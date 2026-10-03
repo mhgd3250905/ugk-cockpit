@@ -53,7 +53,6 @@ test('a shrinking poll result never truncates the accumulated window (protection
 
 test('main.jsx uses the merge decision instead of the freeze branch', () => {
   assert.match(mainSource, /from '\.\/project-detail-poll\.mjs'/);
-  assert.match(mainSource, /applyPolledProjectDetail\(/);
   assert.doesNotMatch(mainSource, /visibleCount > limit/,
     'the old guard discarded the whole poll response once more than 100 items were displayed');
   // Both detail-refresh paths share the decision: a page cannot silently

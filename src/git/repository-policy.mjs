@@ -202,6 +202,7 @@ function gitOptions(overrides = {}) {
     timeoutMs: overrides.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     maxBuffer: overrides.maxBuffer ?? DEFAULT_MAX_BUFFER,
     acceptExitCodes: overrides.acceptExitCodes ?? [0, 1],
+    signal: overrides.signal,
   };
 }
 

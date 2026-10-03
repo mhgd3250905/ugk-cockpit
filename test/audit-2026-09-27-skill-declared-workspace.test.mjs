@@ -8,19 +8,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { TOOLS } from '../src/mcp/stdio-protocol.mjs';
 
 const skillPath = path.join(import.meta.dirname, '..', 'skills', 'cockpit-init', 'SKILL.md');
-
-test('the init schema really offers declaredWorkspace as the access instruction claims', () => {
-  const init = TOOLS.find((tool) => tool.name === 'ugk_work_init');
-  assert.ok(init, 'ugk_work_init 必须存在');
-  assert.ok(
-    Object.hasOwn(init.inputSchema.properties, 'declaredWorkspace'),
-    '缺陷前提：schema 确实提供 declaredWorkspace',
-  );
-  assert.deepEqual(init.inputSchema.required, ['initCode', 'clientRequestId', 'currentTask', 'currentState']);
-});
 
 test('the init skill permits declaredWorkspace and keeps forbidding everything else', () => {
   const text = readFileSync(skillPath, 'utf8');

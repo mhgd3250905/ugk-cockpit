@@ -136,7 +136,7 @@ test('completed outcome is refused for an incoherent final snapshot', (t) => {
   db.close();
 });
 
-test('50 forced exits at start and finish durable boundaries recover cleanly', (t) => {
+test('each start and finish durable boundary survives a real process exit and replays once', (t) => {
   const { dbPath } = fixture(t);
   const db = openCockpitDatabase(dbPath);
   const startPoints = [
@@ -154,49 +154,71 @@ test('50 forced exits at start and finish durable boundaries recover cleanly', (
     'finish.after_command_commit_before_transaction_commit',
     'finish.after_transaction_commit_before_response',
   ];
-  for (let index = 0; index < 50; index += 1) {
-    const start = {
-      ...startRequest(),
-      commandId: `crash-start-${index}`,
-      runId: `crash-run-${index}`,
-      worktreeId: `crash-worktree-${index}`,
-      canonicalPath: `E:\\fixture\\crash-${index}`,
-    };
-    assert.equal(crashWorker(dbPath, 'crash-start-at', {
-      request: start,
-      faultPoint: startPoints[index % startPoints.length],
-    }).status, 91);
-    const started = startWriteRun(db, start);
-    assert.equal(started.ok, true);
+  // These are independent transaction boundaries. Cycling the same points 50
+  // times adds process launches, not another failure mode. Exercise every point
+  // once and inspect the durable state before replay as well as after it.
+  const cases = [
+    ...startPoints.map((point) => ({ stage: 'start', point })),
+    ...finishPoints.map((point) => ({ stage: 'finish', point })),
+  ];
+  try {
+    for (const [index, { stage, point }] of cases.entries()) {
+      const start = {
+        ...startRequest(),
+        commandId: `crash-start-${index}`,
+        runId: `crash-run-${index}`,
+        worktreeId: `crash-worktree-${index}`,
+        canonicalPath: `E:\\fixture\\crash-${index}`,
+      };
+      if (stage === 'start') {
+        assert.equal(crashWorker(dbPath, 'crash-start-at', { request: start, faultPoint: point }).status, 91, point);
+        const committed = point === 'start.after_transaction_commit_before_response';
+        assert.equal(db.prepare('SELECT count(*) AS n FROM runs WHERE id = ?').get(start.runId).n, Number(committed), point);
+        assert.equal(db.prepare('SELECT count(*) AS n FROM snapshots WHERE run_id = ?').get(start.runId).n, Number(committed), point);
+        assert.equal(db.prepare('SELECT count(*) AS n FROM write_leases WHERE run_id = ?').get(start.runId).n, Number(committed), point);
+        assert.equal(readCommand(db, start.commandId).state, committed ? 'committed' : 'received', point);
+      }
+      const started = startWriteRun(db, start);
+      assert.equal(started.ok, true, point);
+      assert.deepEqual(startWriteRun(db, start), started, point);
 
-    const finish = {
-      commandId: `crash-finish-${index}`,
-      runId: start.runId,
-      expectedRevision: 1,
-      leaseGeneration: started.leaseGeneration,
-      outcome: 'completed',
-      summary: 'recovered after forced exit',
-      acknowledgeUnattributed: true,
-      finalSnapshot: {
-        ...start.baseline,
-        worktreeFingerprint: `tree-after-${index}`,
-        repositoryIdentity: start.repositoryIdentity,
-        worktreeIdentity: start.worktreeId,
-        headRelation: 'same',
-      },
-    };
-    assert.equal(crashWorker(dbPath, 'crash-finish-at', {
-      request: finish,
-      faultPoint: finishPoints[index % finishPoints.length],
-    }).status, 91);
-    assert.equal(finishRun(db, finish).ok, true);
-  }
-  assert.equal(db.prepare('SELECT count(*) AS count FROM runs').get().count, 50);
-  assert.equal(db.prepare('SELECT count(*) AS count FROM handoff_receipts').get().count, 50);
-  assert.equal(db.prepare('SELECT count(*) AS count FROM write_leases').get().count, 0);
-  assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
-  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
-  db.close();
+      const finish = {
+        commandId: `crash-finish-${index}`,
+        runId: start.runId,
+        expectedRevision: 1,
+        leaseGeneration: started.leaseGeneration,
+        outcome: 'completed',
+        summary: 'recovered after forced exit',
+        acknowledgeUnattributed: true,
+        finalSnapshot: {
+          ...start.baseline,
+          worktreeFingerprint: `tree-after-${index}`,
+          repositoryIdentity: start.repositoryIdentity,
+          worktreeIdentity: start.worktreeId,
+          headRelation: 'same',
+        },
+      };
+      if (stage === 'finish') {
+        assert.equal(crashWorker(dbPath, 'crash-finish-at', { request: finish, faultPoint: point }).status, 91, point);
+        const committed = point === 'finish.after_transaction_commit_before_response';
+        assert.equal(db.prepare('SELECT count(*) AS n FROM handoff_receipts WHERE run_id = ?').get(start.runId).n, Number(committed), point);
+        assert.equal(db.prepare("SELECT count(*) AS n FROM snapshots WHERE run_id = ? AND phase = 'final'").get(start.runId).n, Number(committed), point);
+        assert.equal(db.prepare('SELECT lifecycle FROM runs WHERE id = ?').get(start.runId).lifecycle, committed ? 'completed' : 'active', point);
+        assert.equal(db.prepare('SELECT count(*) AS n FROM write_leases WHERE run_id = ?').get(start.runId).n, Number(!committed), point);
+        assert.equal(readCommand(db, finish.commandId).state, committed ? 'committed' : 'observing', point);
+      }
+      const finished = finishRun(db, finish);
+      assert.equal(finished.ok, true, point);
+      assert.deepEqual(finishRun(db, finish), finished, point);
+      assert.equal(db.prepare('SELECT count(*) AS n FROM handoff_receipts WHERE run_id = ?').get(start.runId).n, 1, point);
+      assert.equal(db.prepare('SELECT count(*) AS n FROM write_leases WHERE run_id = ?').get(start.runId).n, 0, point);
+    }
+    assert.equal(db.prepare('SELECT count(*) AS count FROM runs').get().count, cases.length);
+    assert.equal(db.prepare('SELECT count(*) AS count FROM handoff_receipts').get().count, cases.length);
+    assert.equal(db.prepare('SELECT count(*) AS count FROM write_leases').get().count, 0);
+    assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  } finally { db.close(); }
 });
 
 test('finalize cannot change the frozen finish outcome or summary', (t) => {

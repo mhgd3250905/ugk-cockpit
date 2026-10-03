@@ -1,6 +1,6 @@
 {
   "name": "ugk-cockpit",
-  "version": "0.1.0-alpha.64",
+  "version": "0.1.0-alpha.67",
   "private": true,
   "type": "module",
   "engines": {
@@ -17,7 +17,7 @@
     "build:plugin:zcode": "node scripts/build-zcode-plugin.mjs",
     "dev:web": "vite",
     "build:web": "vite build",
-    "test": "node --test --test-concurrency=1",
+    "test": "node --test --test-concurrency=2",
     "test:quick": "node scripts/run-quick-tests.mjs",
     "pretest:quick": "node scripts/check-test-suite.mjs .",
     "test:phase0": "node --test --test-concurrency=1 test/phase0/*.test.mjs",

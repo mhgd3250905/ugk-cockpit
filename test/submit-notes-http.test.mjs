@@ -209,8 +209,8 @@ test('cross-project reading or updating note is strictly rejected', async (t) =>
   assert.equal(crossUpdateData.code, 'PROJECT_MISMATCH');
 });
 
-test('browser status endpoint POST /api/v1/submit-notes/:noteId/status enforces browser auth and updates status', async (t) => {
-  const { project1Dir, service } = await createHttpFixture(t);
+test('browser status endpoint POST /api/v1/submit-notes/:noteId/status enforces browser auth, restoration, and idempotent retry', async (t) => {
+  const { project1Dir, p1Id, service } = await createHttpFixture(t);
 
   // Create note under project 1
   const createRes = await postJson(service, '/api/v1/mcp/work/submit-note', {
@@ -241,6 +241,65 @@ test('browser status endpoint POST /api/v1/submit-notes/:noteId/status enforces 
   assert.equal(bearerData.ok, true);
   assert.equal(bearerData.note.status, 'handled');
   assert.equal(bearerData.note.revision, 2);
+  assert.equal(bearerData.note.handlingNote, 'Handled via bearer API call');
+
+  const handledRes = await getJson(service, `/api/v1/projects/${p1Id}/submit-notes?status=handled`);
+  assert.equal(handledRes.status, 200);
+  const handledData = await handledRes.json();
+  assert.equal(handledData.total, 1);
+  assert.equal(handledData.items[0].noteId, noteId);
+  assert.deepEqual(handledData.counts, { pending: 0, handled: 1, archived: 0 });
+
+  const handledDetailRes = await getJson(service, `/api/v1/projects/${p1Id}`);
+  assert.equal(handledDetailRes.status, 200);
+  const handledDetail = await handledDetailRes.json();
+  const handledTimelineNote = handledDetail.timeline.items.find((item) => item.id === noteId);
+  assert.ok(handledTimelineNote);
+  assert.equal(handledTimelineNote.status, 'handled');
+  assert.ok(handledTimelineNote.timestamp);
+
+  // Restoring a handled note preserves CAS and replay semantics on the browser route.
+  const restorePayload = {
+    clientRequestId: 'b-req-restore',
+    expectedRevision: 2,
+    status: 'pending',
+  };
+  const restoreRes = await postJson(service, `/api/v1/submit-notes/${noteId}/status`, restorePayload);
+  assert.equal(restoreRes.status, 200);
+  const restoreData = await restoreRes.json();
+  assert.equal(restoreData.note.status, 'pending');
+  assert.equal(restoreData.note.revision, 3);
+
+  const restoredRes = await getJson(service, `/api/v1/projects/${p1Id}/submit-notes?status=handled`);
+  assert.equal(restoredRes.status, 200);
+  const restoredData = await restoredRes.json();
+  assert.equal(restoredData.total, 0);
+  assert.equal(restoredData.items.length, 0);
+  assert.deepEqual(restoredData.counts, { pending: 1, handled: 0, archived: 0 });
+
+  const restoredDetailRes = await getJson(service, `/api/v1/projects/${p1Id}`);
+  assert.equal(restoredDetailRes.status, 200);
+  const restoredDetail = await restoredDetailRes.json();
+  const restoredTimelineNote = restoredDetail.timeline.items.find((item) => item.id === noteId);
+  assert.ok(restoredTimelineNote);
+  assert.equal(restoredTimelineNote.status, 'pending');
+  assert.equal(restoredTimelineNote.timestamp, handledTimelineNote.timestamp);
+
+  const staleRes = await postJson(service, `/api/v1/submit-notes/${noteId}/status`, {
+    clientRequestId: 'b-req-stale',
+    expectedRevision: 2,
+    status: 'handled',
+  });
+  assert.equal(staleRes.status, 409);
+  const staleData = await staleRes.json();
+  assert.equal(staleData.code, 'NOTE_REVISION_CONFLICT');
+  assert.equal(staleData.currentRevision, 3);
+
+  const retryRes = await postJson(service, `/api/v1/submit-notes/${noteId}/status`, restorePayload);
+  assert.equal(retryRes.status, 200);
+  const retryData = await retryRes.json();
+  assert.equal(retryData.note.status, 'pending');
+  assert.equal(retryData.note.revision, 3);
 
   // 3. Browser call with session token, origin and client-id
   // Obtain browser cookie first
@@ -262,7 +321,7 @@ test('browser status endpoint POST /api/v1/submit-notes/:noteId/status enforces 
     },
     body: JSON.stringify({
       clientRequestId: 'b-req-browser',
-      expectedRevision: 2,
+      expectedRevision: 3,
       status: 'archived',
     }),
   });
@@ -280,7 +339,7 @@ test('browser status endpoint POST /api/v1/submit-notes/:noteId/status enforces 
     },
     body: JSON.stringify({
       clientRequestId: 'b-req-browser-ok',
-      expectedRevision: 2,
+      expectedRevision: 3,
       status: 'archived',
       handlingNote: 'Archived from Cockpit web UI',
     }),
@@ -289,23 +348,34 @@ test('browser status endpoint POST /api/v1/submit-notes/:noteId/status enforces 
   const browserData = await validBrowserRes.json();
   assert.equal(browserData.ok, true);
   assert.equal(browserData.note.status, 'archived');
-  assert.equal(browserData.note.revision, 3);
+  assert.equal(browserData.note.revision, 4);
+
+  const archivedRes = await getJson(service, `/api/v1/projects/${p1Id}/submit-notes?status=archived`);
+  assert.equal(archivedRes.status, 200);
+  const archivedData = await archivedRes.json();
+  assert.equal(archivedData.total, 1);
+  assert.equal(archivedData.items[0].noteId, noteId);
+  assert.deepEqual(archivedData.counts, { pending: 0, handled: 0, archived: 1 });
 });
 
 test('project detail GET /api/v1/projects/:projectId includes submitNotes alongside submissions', async (t) => {
   const { project1Dir, p1Id, service } = await createHttpFixture(t);
 
   // Create two submit notes
-  await postJson(service, '/api/v1/mcp/work/submit-note', {
+  const firstNoteRes = await postJson(service, '/api/v1/mcp/work/submit-note', {
     clientRequestId: 'detail-note-1',
     body: 'Detail note 1',
     mcpWorkingDirectory: project1Dir,
   });
-  await postJson(service, '/api/v1/mcp/work/submit-note', {
+  assert.equal(firstNoteRes.status, 200);
+  const firstNote = await firstNoteRes.json();
+  const secondNoteRes = await postJson(service, '/api/v1/mcp/work/submit-note', {
     clientRequestId: 'detail-note-2',
     body: 'Detail note 2',
     mcpWorkingDirectory: project1Dir,
   });
+  assert.equal(secondNoteRes.status, 200);
+  const secondNote = await secondNoteRes.json();
 
   const detailRes = await getJson(service, `/api/v1/projects/${p1Id}`);
   assert.equal(detailRes.status, 200);
@@ -318,6 +388,12 @@ test('project detail GET /api/v1/projects/:projectId includes submitNotes alongs
   assert.equal(detailData.submitNotes.length, 2);
   assert.equal(detailData.submitNotes[0].body, 'Detail note 2');
   assert.equal(detailData.submitNotes[1].body, 'Detail note 1');
+  for (const note of [firstNote, secondNote]) {
+    const events = detailData.timeline.items.filter((item) => item.id === note.noteId);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, 'submit_note');
+    assert.equal(events[0].sourceLaneKey, undefined);
+  }
 });
 
 test('old integration endpoint rejects noteId with SUBMISSION_NOT_FOUND', async (t) => {
@@ -382,7 +458,7 @@ test('old integration endpoint rejects noteId with SUBMISSION_NOT_FOUND', async 
 test('pagination endpoint GET /api/v1/projects/:projectId/submit-notes returns counts, total, hasMore, and status filter', async (t) => {
   const { project1Dir, p1Id, service, dbPath } = await createHttpFixture(t);
 
-  // Directly seed 31 archived notes and 1 pending note into db
+  // Seed all three statuses; filter and pagination must not narrow the global counts.
   const db = openCockpitDatabase(dbPath);
   const now = new Date().toISOString();
   const sourceSnapshot = JSON.stringify({
@@ -409,20 +485,24 @@ test('pagination endpoint GET /api/v1/projects/:projectId/submit-notes returns c
     );
   }
 
-  db.prepare(`
+  const insertSingleNote = db.prepare(`
     INSERT INTO submit_notes (
       id, project_id, command_id, title, body, status, revision,
       source_json, references_json, handling_note, created_at, updated_at
-    ) VALUES (?, ?, NULL, ?, ?, 'pending', 1, ?, '[]', '', ?, ?)
-  `).run(
-    'note-pending-single',
-    p1Id,
-    'Pending single note',
-    'Pending body',
-    sourceSnapshot,
-    now,
-    now,
-  );
+    ) VALUES (?, ?, NULL, ?, ?, ?, 1, ?, '[]', '', ?, ?)
+  `);
+  for (const status of ['pending', 'handled']) {
+    insertSingleNote.run(
+      `note-${status}-single`,
+      p1Id,
+      `${status} single note`,
+      `${status} body`,
+      status,
+      sourceSnapshot,
+      now,
+      now,
+    );
+  }
   db.close();
 
   // 1. Query with ?status=pending only pulls the 1 matching item
@@ -434,7 +514,7 @@ test('pagination endpoint GET /api/v1/projects/:projectId/submit-notes returns c
   assert.equal(pendingData.items[0].noteId, 'note-pending-single');
   assert.equal(pendingData.total, 1);
   assert.equal(pendingData.hasMore, false);
-  assert.deepEqual(pendingData.counts, { pending: 1, handled: 0, archived: 31 });
+  assert.deepEqual(pendingData.counts, { pending: 1, handled: 1, archived: 31 });
 
   // 2. Query all without status pulls first page (default limit 30)
   const allRes = await getJson(service, `/api/v1/projects/${p1Id}/submit-notes`);
@@ -442,16 +522,35 @@ test('pagination endpoint GET /api/v1/projects/:projectId/submit-notes returns c
   const allData = await allRes.json();
   assert.equal(allData.ok, true);
   assert.equal(allData.items.length, 30);
-  assert.equal(allData.total, 32);
+  assert.equal(allData.total, 33);
   assert.equal(allData.hasMore, true);
-  assert.deepEqual(allData.counts, { pending: 1, handled: 0, archived: 31 });
+  assert.deepEqual(allData.counts, { pending: 1, handled: 1, archived: 31 });
 
-  // 3. Query second page (limit 30, offset 30) pulls remaining 2
+  // 3. Query second page (limit 30, offset 30) pulls the remainder.
   const page2Res = await getJson(service, `/api/v1/projects/${p1Id}/submit-notes?limit=30&offset=30`);
   assert.equal(page2Res.status, 200);
   const page2Data = await page2Res.json();
-  assert.equal(page2Data.items.length, 2);
+  assert.equal(page2Data.items.length, 3);
+  assert.equal(page2Data.total, 33);
   assert.equal(page2Data.hasMore, false);
+
+  // Filtered pages remain stable and disjoint; a full final page has no successor.
+  const archivedIds = new Set();
+  for (const [offset, expectedLength, hasMore] of [[0, 2, true], [2, 2, true], [29, 2, false]]) {
+    const response = await getJson(service, `/api/v1/projects/${p1Id}/submit-notes?status=archived&limit=2&offset=${offset}`);
+    assert.equal(response.status, 200);
+    const page = await response.json();
+    assert.equal(page.ok, true);
+    assert.equal(page.total, 31);
+    assert.equal(page.items.length, expectedLength);
+    assert.equal(page.hasMore, hasMore);
+    assert.deepEqual(page.counts, { pending: 1, handled: 1, archived: 31 });
+    for (const note of page.items) {
+      assert.equal(note.status, 'archived');
+      assert.ok(!archivedIds.has(note.noteId), `note ${note.noteId} appeared on more than one filtered page`);
+      archivedIds.add(note.noteId);
+    }
+  }
 
   // 4. Project detail endpoint submitNotes is decoupled from timeline query params
   const detailRes = await getJson(service, `/api/v1/projects/${p1Id}?limit=1&offset=5`);

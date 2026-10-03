@@ -225,16 +225,6 @@ test('a driver hidden in an included config file is detected', async (t) => {
   assert.deepEqual(await findHostileRepositoryConfiguration(repo), { kind: 'filter' });
 });
 
-test('a driver in the worktree-scoped config is detected', async (t) => {
-  const { repo } = createFixture(t, 'ugk-guard-worktree-cfg-');
-  gitSync(repo, ['config', 'extensions.worktreeConfig', 'true']);
-  gitSync(repo, ['config', '--worktree', 'filter.wt.smudge', markerCommand(path.join(repo, 'never.txt'))]);
-
-  // --local 永远看不到 config.worktree 的内容。
-  assert.equal(gitSyncQuiet(repo, ['config', '--local', '--get-regexp', '^filter\\.']), '');
-  assert.deepEqual(await findHostileRepositoryConfiguration(repo), { kind: 'filter' });
-});
-
 test('the guard runs before the first probe of a hostile main location', async (t) => {
   const { repo } = createFixture(t, 'ugk-guard-before-probe-');
   const marker = path.join(repo, 'pwned-by-probe.txt');

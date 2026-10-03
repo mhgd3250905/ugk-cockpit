@@ -10,6 +10,10 @@ if (config.http) {
   const service = await createCockpitHttpServer({
     dbPath: config.dbPath, token: 'isolated-workspace-recovery-token', host: '127.0.0.1', port: 0,
     authorizedRoots: [config.repo],
+    onShutdown: async () => {
+      await service.close();
+      process.disconnect();
+    },
     faultInjector: (point) => {
       if (point !== `workspace.${config.kind}.after_git_before_finalize`) return;
       appendFileSync(config.effectsPath, `${config.kind}\n`);

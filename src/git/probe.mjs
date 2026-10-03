@@ -121,13 +121,16 @@ export async function git(cwd, args, {
   // `" lead/.gitattributes"` 的首空格吃掉，让调用方解析到一个不存在的路径。
   // 需要逐字节输出（分隔符记录、路径列表）的调用显式要求 raw。
   raw = false,
+  signal,
 } = {}) {
   const configArgs = Array.isArray(config)
     ? config
     : Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${value}`]);
+  let childClosed;
   try {
-    const result = await execFileAsync('git', [...SAFE_GIT_PREFIX, ...await remoteAuthArguments(args), ...configArgs, ...args], {
+    const execution = execFileAsync('git', [...SAFE_GIT_PREFIX, ...await remoteAuthArguments(args), ...configArgs, ...args], {
       cwd,
+      signal,
       timeout: timeoutMs,
       maxBuffer,
       windowsHide: true,
@@ -135,6 +138,13 @@ export async function git(cwd, args, {
       encoding: 'utf8',
       env: safeGitEnvironment(),
     });
+    // AbortSignal can reject execFile's promise before the Windows child has
+    // released its handles. Cancellable observations must drain the child,
+    // so closing the service cannot leave Git working on a detached cache.
+    if (signal && execution.child) {
+      childClosed = new Promise((resolve) => execution.child.once('close', resolve));
+    }
+    const result = await execution;
     return { exitCode: 0, stdout: raw ? result.stdout : result.stdout.trim() };
   } catch (error) {
     if (acceptExitCodes.includes(error?.code)) {
@@ -146,6 +156,8 @@ export async function git(cwd, args, {
       throw bufErr;
     }
     throw error;
+  } finally {
+    if (childClosed) await childClosed;
   }
 }
 

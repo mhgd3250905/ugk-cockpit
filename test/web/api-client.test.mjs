@@ -2,7 +2,7 @@ import { withDeadline } from '../../scripts/test-support/deadline.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
-import { CLIENT_ID_KEY, createApiClient, FOLDER_SELECT_TIMEOUT_MS } from '../../web/src/api.js';
+import { CLIENT_ID_KEY, createApiClient, FOLDER_SELECT_TIMEOUT_MS, PULL_REQUEST_CHECK_TIMEOUT_MS } from '../../web/src/api.js';
 
 function response(status, body = {}) {
   return {
@@ -23,6 +23,23 @@ function memoryStorage(initial = {}) {
 function createClient(options) {
   return createApiClient({ origin: 'http://127.0.0.1:41737', ...options });
 }
+
+test('foreground PR checks have a bounded queue budget while dashboard reads keep the normal deadline', async (t) => {
+  const budgets = [];
+  t.mock.method(AbortSignal, 'timeout', (milliseconds) => {
+    budgets.push(milliseconds);
+    return new AbortController().signal;
+  });
+  const api = createClient({
+    fetchImpl: async () => response(200, { ok: true }),
+    storage: memoryStorage({ [CLIENT_ID_KEY]: 'browser-stable-client-0001' }),
+    randomUUID: () => 'not-used',
+  });
+  await api('/api/v1/projects/project-1/pull-requests?refresh=1');
+  await api('/api/v1/dashboard');
+  assert.equal(PULL_REQUEST_CHECK_TIMEOUT_MS, 30_000);
+  assert.deepEqual(budgets, [30_000, 15_000]);
+});
 
 test('API client renews an expired local browser session and retries once', async () => {
   const calls = [];

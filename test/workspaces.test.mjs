@@ -460,6 +460,7 @@ test('idempotent replay of same commandId returns identical result without dupli
 
   assert.equal(res2.ok, true);
   assert.equal(res2.spaceId, res1.spaceId);
+  assert.equal(res2.canonicalPath, res1.canonicalPath);
   assert.equal(createCount, 1, 'git worktree must not be invoked on command replay');
 
   const countSpaces = db.prepare('SELECT count(*) AS count FROM development_spaces WHERE project_id = ?').get('proj-1').count;

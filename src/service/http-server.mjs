@@ -95,6 +95,7 @@ import {
 import { serveWebAsset as defaultServeWebAsset } from './web-assets.mjs';
 import { createDiagnosticLogger, readRecentSessionDiagnostics } from './diagnostics.mjs';
 import { VERSION } from '../version.mjs';
+import { createPullRequestMonitor } from '../core/pull-request-monitor.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 // MCP tool payloads are admitted by the stdio gate up to the core persistence
@@ -2693,16 +2694,21 @@ export async function createCockpitHttpServer({
   createGitWorktree,
   checkBranchExists,
   diagnosticLogDirectory = path.join(path.dirname(dbPath), 'logs'),
+  pullRequestMonitorFactory = createPullRequestMonitor,
   onShutdown,
 }) {
   if (!token || token.length < 32) throw new Error('A local API token of at least 32 characters is required.');
   const db = openCockpitDatabase(dbPath);
+  const pullRequestMonitor = pullRequestMonitorFactory({ db });
   const startedAt = new Date().toISOString();
   const startedClock = performance.now();
   const activeRequests = new Set();
   let closing;
   function close() {
     closing ??= (async () => {
+      // PR observations are disposable read-only cache entries. Cancel their
+      // children before draining requests or closing the durable database.
+      const pullRequestTasksClosed = pullRequestMonitor.close();
       const SHUTDOWN_GRACE_MS = 5_000;
       let listenerError = null;
       // Resolve instead of reject: `server.close` reports its error asynchronously
@@ -2727,6 +2733,7 @@ export async function createCockpitHttpServer({
         // from closing — but said out loud, or the hang below looks like nothing.
         process.stderr.write(`[ugk-cockpit] shutdown: folder picker release failed: ${error?.code ?? error?.message ?? 'UNKNOWN'}\n`);
       }
+      await pullRequestTasksClosed;
       // A handler that never settles must not turn shutdown into an indefinite hang.
       // After the grace period the remaining connections are forced closed; the
       // handlers are still drained before the database closes, so a request that was
@@ -2768,6 +2775,16 @@ export async function createCockpitHttpServer({
   const browserSessionToken = randomBytes(32).toString('base64url');
   const mcpSessions = new Map();
   const diagnosticLogger = createDiagnosticLogger({ directory: diagnosticLogDirectory });
+
+  function projectPullRequestSnapshot(projectId, { schedule = false, force = false } = {}) {
+    const snapshot = pullRequestMonitor.peek(projectId);
+    if (schedule && !closing) {
+      // Never put GitHub latency on the dashboard/detail response path. Browser
+      // polling reads the cache while this bounded monitor refreshes it.
+      pullRequestMonitor.read(projectId, { force }).catch(() => {});
+    }
+    return snapshot;
+  }
 
   // The folders a user has actually granted are durable database facts: a
   // project keeps the folder it was registered from, and every development
@@ -4102,6 +4119,22 @@ export async function createCockpitHttpServer({
         return;
       }
 
+      const pullRequestsMatch = url.pathname.match(/^\/api\/v1\/projects\/([^/]+)\/pull-requests$/);
+      if (request.method === 'GET' && pullRequestsMatch) {
+        // The workbench owns this observation entry point; Agent tools retain
+        // their independent, explicit PR-audit flow and scoped MCP surface.
+        if (authentication.kind !== 'browser') { sendError(response, 'AUTH_REQUIRED'); return; }
+        const projectId = decodeURIComponent(pullRequestsMatch[1]);
+        if (!db.prepare('SELECT id FROM projects WHERE id = ? AND removed_at IS NULL').get(projectId)) {
+          sendError(response, 'PROJECT_NOT_FOUND'); return;
+        }
+        const snapshot = await pullRequestMonitor.read(projectId, {
+          force: url.searchParams.get('refresh') === '1',
+        });
+        sendJson(response, 200, { ok: true, projectId, pullRequests: snapshot });
+        return;
+      }
+
       const projectDetailMatch = url.pathname.match(/^\/api\/v1\/projects\/([^/]+)$/);
       if (request.method === 'GET' && projectDetailMatch) {
         const projectId = decodeURIComponent(projectDetailMatch[1]);
@@ -4163,6 +4196,12 @@ export async function createCockpitHttpServer({
           ok: true,
           refreshedAt: new Date().toISOString(),
           ...detail,
+          project: {
+            ...detail.project,
+            pullRequests: projectPullRequestSnapshot(projectId, {
+              schedule: authentication.kind === 'browser' && !detail.project.archived,
+            }),
+          },
           workLineContexts: readWorkLineContexts(db, projectId),
           workLineStates: readWorkLineStates(db, projectId),
           developmentSpaces,
@@ -4622,10 +4661,17 @@ export async function createCockpitHttpServer({
       }
 
       if (request.method === 'GET' && url.pathname === '/api/v1/dashboard') {
+        const projects = readDashboard(db).map((project) => ({
+          ...project,
+          pullRequests: projectPullRequestSnapshot(project.id, {
+            schedule: authentication.kind === 'browser',
+            force: url.searchParams.get('refreshPullRequests') === '1',
+          }),
+        }));
         sendJson(response, 200, {
           ok: true,
           refreshedAt: new Date().toISOString(),
-          projects: readDashboard(db),
+          projects,
           archivedProjects: readDashboard(db, { archived: true }),
         });
         return;
@@ -5534,6 +5580,7 @@ export async function createCockpitHttpServer({
       server.listen(port, host, resolve);
     });
   } catch (error) {
+    await pullRequestMonitor.close();
     db.close();
     throw error;
   }

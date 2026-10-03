@@ -111,3 +111,65 @@ body { font-family: var(--font-sans); }
 .conversation-transfer-result > button:hover,
 .conversation-control-actions > button:hover { background: var(--wb-surface); border-color: var(--wb-muted); }
 .control-content > .notice-banner { margin-bottom: 24px; }
+
+/* PR attention stays independent of AI session status in both project views. */
+.project-pr-notice { margin: 0 14px 14px; padding: 12px; border: 1px solid var(--wb-line); border-left: 3px solid var(--wb-muted); border-radius: 7px; color: var(--wb-muted); background: var(--background-subtle); }
+.project-pr-notice.is-attention { border-color: color-mix(in srgb, var(--warning-strong) 40%, var(--wb-line)); border-left-color: var(--warning-strong); color: var(--warning-emphasis); background: var(--warning-soft); }
+.project-pr-header { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.project-pr-summary { display: grid; grid-template-columns: 18px minmax(0, 1fr) 16px; align-items: center; gap: 10px; width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.project-pr-summary:hover .project-pr-copy strong { text-decoration: underline; text-underline-offset: 3px; }
+.project-pr-chevron { transition: transform 160ms var(--wb-ease); }
+.project-pr-summary[aria-expanded='true'] .project-pr-chevron { transform: rotate(180deg); }
+.project-pr-copy { min-width: 0; }
+.project-pr-copy strong { display: block; font-size: 14px; font-weight: 600; }
+.project-pr-copy p { margin: 3px 0 0; color: var(--wb-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.project-pr-action { display: inline-flex; align-items: center; justify-content: center; gap: 6px; justify-self: end; min-height: 32px; padding: 5px 9px; border: 1px solid var(--wb-line); border-radius: 5px; background: var(--wb-surface); color: var(--wb-ink); font-size: 12px; font-weight: 500; cursor: pointer; }
+.project-pr-action:hover { background: var(--wb-raised); border-color: var(--wb-muted); }
+.project-pr-notice.is-attention .project-pr-action { border-color: color-mix(in srgb, var(--warning-strong) 38%, var(--wb-line)); }
+.project-pr-loading { display: inline-flex; flex: 0 0 16px; align-items: center; justify-content: center; width: 16px; height: 16px; color: var(--wb-muted); }
+.card-title-line > .project-pr-loading { margin-left: auto; }
+.project-pr-loading svg { animation: project-pr-spin .9s linear infinite; }
+@keyframes project-pr-spin { to { transform: rotate(360deg); } }
+.project-pr-preview { margin-top: 12px; padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--warning-strong) 24%, var(--wb-line)); }
+.project-pr-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.project-pr-list > li { min-width: 0; }
+.project-pr-item-link, .project-pr-item-text { display: flex; align-items: baseline; gap: 7px; min-width: 0; color: var(--wb-ink); font-size: 13px; line-height: 1.6; }
+.project-pr-item-link > span:nth-child(2), .project-pr-item-text > span:nth-child(2) { min-width: 0; overflow-wrap: anywhere; }
+.project-pr-item-link > svg { flex-shrink: 0; margin-left: auto; }
+.project-pr-item-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.project-pr-number { color: var(--warning-emphasis); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.project-pr-branches { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 3px 0 0; color: var(--wb-muted); font-size: 11px; }
+.project-pr-branches span { overflow-wrap: anywhere; }
+.project-pr-preview-more, .project-pr-preview-empty { margin: 10px 0 0; color: var(--wb-muted); font-size: 12px; }
+.project-pr-preview-more a { color: var(--wb-ink); margin-left: 6px; text-decoration: underline; text-underline-offset: 3px; }
+.is-list .project-card > .card-open { grid-column: 1; grid-row: 1; }
+.is-list .project-card > .card-foot { grid-column: 2; grid-row: 1; }
+.is-list .project-card > .project-pr-notice { grid-column: 1 / -1; grid-row: 2; margin: 0 10px 12px 58px; }
+.project-detail-page > .project-pr-notice { margin: 0 0 24px; padding: 14px 16px; }
+.is-list .project-pr-header, .project-detail-page > .project-pr-notice .project-pr-header { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; }
+.is-list .project-pr-header > .project-pr-action, .project-detail-page > .project-pr-notice .project-pr-action { grid-column: 2; }
+.pr-review-dialog { width: min(840px, calc(100vw - 32px)); max-width: 840px; }
+.pr-review-dialog [data-slot='dialog-body'] { min-width: 0; }
+.pr-review-count { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--warning-emphasis); margin-bottom: 18px; }
+.pr-review-count span { margin-left: auto; color: var(--wb-muted); font-size: 12px; }
+.pr-review-label { display: block; margin-bottom: 8px; color: var(--wb-ink); font-size: 13px; font-weight: 500; }
+.pr-review-prompt { width: 100%; min-height: 280px; max-height: min(46vh, 440px); resize: vertical; color: var(--wb-ink); line-height: 1.7; font-size: 13px; }
+.pr-review-copy-status { margin: 12px 0 0; color: var(--wb-muted); font-size: 13px; }
+.pr-review-copy-status.needs-manual { color: var(--warning-emphasis); }
+.pr-review-state { color: var(--wb-muted); padding-block: 12px; }
+.pr-review-error { color: var(--wb-ink); padding: 14px 16px; background: var(--warning-subtle); border: 1px solid var(--wb-line); border-radius: 7px; }
+.pr-review-error p { color: var(--wb-muted); margin: 7px 0 0; font-size: 13px; }
+.pr-review-dialog [data-slot='dialog-footer'] { flex-wrap: wrap; }
+.pr-review-dialog button { gap: 6px; }
+@media (max-width: 700px) {
+  .is-list .project-card > .card-foot { grid-column: 1; grid-row: 3; }
+  .is-list .project-card > .project-pr-notice { margin-left: 8px; margin-right: 8px; }
+  .is-list .project-pr-header, .project-detail-page > .project-pr-notice .project-pr-header { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .is-list .project-pr-header > .project-pr-action, .project-detail-page > .project-pr-notice .project-pr-action { grid-column: 1; }
+  .pr-review-count span { margin-left: 0; width: 100%; }
+  .pr-review-prompt { min-height: 240px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .project-pr-loading svg { animation: none; }
+  .project-pr-chevron { transition: none; }
+}

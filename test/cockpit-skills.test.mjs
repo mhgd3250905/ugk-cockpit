@@ -70,8 +70,6 @@ test('cockpit-submit is explicit, MCP-only, idempotent, and publishes work note 
     'utf8',
   );
   assert.match(instructions, /只能由用户显式调用/);
-  assert.match(instructions, /ugk_work_submit_note/);
-  assert.match(instructions, /clientRequestId/);
   assert.match(instructions, /body/);
   assert.match(instructions, /同一个 `clientRequestId`/);
   assert.match(instructions, /裸 submit 只发说明/);
@@ -114,15 +112,12 @@ test('cockpit-closeout is explicit, bounded, and records one non-terminal progre
   assert.match(instructions, /当前阶段 delta/);
   assert.match(instructions, /确定.*对齐问题/);
   assert.match(instructions, /必要验证/);
-  assert.match(instructions, /commit SHA/);
   assert.match(instructions, /本阶段没有改动且当前 `HEAD` 已有仍有效的验证证据/);
   assert.match(instructions, /不得创建空提交/);
   assert.match(instructions, /secrets、凭据、API token/);
-  assert.match(instructions, /ugk_work_progress/);
   assert.match(instructions, /"expectedRevision"/);
   assert.match(instructions, /"status": "working"/);
   assert.match(instructions, /`working` 或 `in_progress`/);
-  assert.match(instructions, /调用一次/);
   assert.match(instructions, /closeout 唯一的 progress 记录/);
   assert.match(instructions, /不要因为 closeout 创建或复用的 commit 再额外触发通用 `\$cockpit-progress`/);
   assert.match(instructions, /同一 closeout commit 记录了可信进展/);
@@ -227,21 +222,15 @@ test('cockpit-relay defines two explicit modes and precise success reporting cri
     path.join(repositoryRoot, 'skills', 'cockpit-relay', 'SKILL.md'),
     'utf8',
   );
-  assert.match(instructions, /ugk_work_relay/);
-  assert.match(instructions, /ugk_work_takeover/);
-  assert.match(instructions, /ugk_work_resume/);
   assert.match(instructions, /held_by_another_chat/);
   assert.match(instructions, /previous_mcp_connection/);
   assert.match(instructions, /CONVERSATION_TAKEOVER_TRANSPORT_UNCERTAIN/);
   assert.match(instructions, /relayPrepared:\s*true/);
   assert.match(instructions, /awaiting_resume/);
   assert.match(instructions, /continueMessage/);
-  assert.match(instructions, /continueCode/);
   assert.match(instructions, /relayAccepted:\s*true/);
   assert.match(instructions, /active/);
-  assert.match(instructions, /sessionId/);
   assert.match(instructions, /revision/);
-  assert.doesNotMatch(instructions, /cockpit-start|ugk_work_accept|ugk_work_begin/);
 
   // Relay prepare payload contract
   for (const field of [

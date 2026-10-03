@@ -11,7 +11,7 @@ import {
   readIntegrationAttempt,
   recordSessionIntegrationReview,
 } from '../src/core/integration-service.mjs';
-import { claimSubmission, readIntegrationClaim, readSubmission } from '../src/core/integrations.mjs';
+import { claimSubmission, createSubmission, readIntegrationClaim, readSubmission } from '../src/core/integrations.mjs';
 import { registerProject, worktreeIdFor } from '../src/core/projects.mjs';
 import { startWriteRun } from '../src/core/runs.mjs';
 import { createDevelopmentSpace, readDevelopmentSpace } from '../src/core/spaces.mjs';
@@ -39,7 +39,7 @@ function snapshot(observation) {
   };
 }
 
-async function fixture(t) {
+async function fixture(t, { journalOnly = false } = {}) {
   const container = mkdtempSync(path.join(os.tmpdir(), 'ugk-integrate-'));
   const mainPath = path.join(container, 'main');
   const spacePath = path.join(container, 'space');
@@ -109,12 +109,44 @@ async function fixture(t) {
   }
 
   writeFileSync(path.join(spacePath, 'feature.txt'), 'ready\n');
-  const submitted = await submitDevelopmentSpace(db, {
-    commandId: 'submit-integration-feature',
-    sessionId: 'session-dev',
-    expectedRevision: 2,
-    summary: '完成功能',
-  });
+  let submitted;
+  if (journalOnly) {
+    // Journal/CAS cases need a real descendant and a valid pending submission,
+    // while the full submit-and-push chain is exercised by the default fixture.
+    git(spacePath, ['add', 'feature.txt']);
+    git(spacePath, ['commit', '-m', 'integration journal fixture']);
+    const sourceCommit = git(spacePath, ['rev-parse', 'HEAD']);
+    submitted = createSubmission(db, {
+      commandId: 'create-integration-journal-submission',
+      projectId: project.projectId,
+      spaceId: space.spaceId,
+      sourceWorktreeId: spaceWorktreeId,
+      targetWorktreeId: mainWorktreeId,
+      sourceBranch: spaceObservation.after.branch,
+      sourceCommit,
+      targetBranch: mainObservation.after.branch,
+      targetHead: mainObservation.after.head,
+      title: 'Integration journal fixture',
+    });
+    assert.equal(submitted.ok, true, JSON.stringify(submitted));
+    const pending = readSubmission(db, submitted.submissionId);
+    assert.deepEqual({
+      status: pending.status, revision: pending.revision,
+      sourceCommit: pending.sourceCommit, targetHead: pending.targetHead,
+      sourceWorktreeId: pending.sourceWorktreeId, targetWorktreeId: pending.targetWorktreeId,
+    }, {
+      status: 'pending', revision: 0,
+      sourceCommit, targetHead: mainObservation.after.head,
+      sourceWorktreeId: spaceWorktreeId, targetWorktreeId: mainWorktreeId,
+    });
+  } else {
+    submitted = await submitDevelopmentSpace(db, {
+      commandId: 'submit-integration-feature',
+      sessionId: 'session-dev',
+      expectedRevision: 2,
+      summary: '完成功能',
+    });
+  }
   assert.equal(submitted.ok, true, JSON.stringify(submitted));
 
   t.after(() => {
@@ -222,7 +254,7 @@ test('main session claims, reviews, fast-forwards, pushes, receipts, and replays
 });
 
 test('review replay binds session and submission fields to the command id', async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { journalOnly: true });
   const { begun } = await approve(f);
   const base = {
     commandId: 'record-review',
@@ -248,7 +280,7 @@ test('review replay binds session and submission fields to the command id', asyn
 });
 
 test('legacy active claim journal replay remains valid without exposing its old deadline', async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { journalOnly: true });
   const commandId = 'legacy-begin-review';
   const legacyClaim = claimSubmission(f.db, {
     commandId,
@@ -288,7 +320,7 @@ test('legacy active claim journal replay remains valid without exposing its old 
 });
 
 test('begin command binds the main-session revision as well as the submission revision', async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { journalOnly: true });
   const request = {
     commandId: 'begin-session-revision-binding',
     sessionId: 'session-main',

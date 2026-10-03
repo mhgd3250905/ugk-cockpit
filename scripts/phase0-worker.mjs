@@ -10,8 +10,18 @@ import {
 const request = JSON.parse(Buffer.from(process.argv[3], 'base64url').toString('utf8'));
 const db = openCockpitDatabase(process.argv[2], { migrate: false });
 
+// The election regressions start all contenders only after every independent
+// database connection is ready. Crash workers use no IPC and exit abruptly at
+// their requested durable boundary as before.
+if (process.argv[4] === '--race-barrier') {
+  const start = new Promise((resolve) => process.once('message', resolve));
+  process.send({ ready: true });
+  if (await start !== 'go') throw new Error('Invalid race barrier release');
+  process.disconnect();
+}
+
 async function retryDatabaseBusy(operation) {
-  // The connection's busy_timeout is 150ms by design, and 100-way write
+  // The connection's busy_timeout is 150ms by design, and multi-process write
   // contention on a slow CI disk can hold BEGIN IMMEDIATE well past the ~1s
   // a small retry budget tolerates. The worker exists to check who wins the
   // election, not how fast the disk is, so stay patient: SQLITE_BUSY is

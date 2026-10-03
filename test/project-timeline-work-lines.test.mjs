@@ -286,9 +286,11 @@ test('timeline includes submit_note on its origin work line without integration 
   assert.equal(noteItem.laneKey, laneA.key);
   assert.equal(noteItem.timestamp, noteCreatedAt);
   assert.equal(noteItem.status, 'pending');
+  assert.equal(noteItem.revision, 1);
   // Confirm NO integration arrow / targetWorktreeId
   assert.equal(noteItem.integratedCommit, undefined);
   assert.equal(noteItem.sourceWorktreeId, undefined);
+  assert.equal(noteItem.sourceLaneKey, undefined);
 
   // Update note status to handled and check that timeline event does NOT move or duplicate
   const updatedTime = '2026-09-03T06:00:00.000Z';
@@ -303,9 +305,12 @@ test('timeline includes submit_note on its origin work line without integration 
   const notesAfter = timelineAfter.items.filter((item) => item.id === 'note-space-a');
   assert.equal(notesAfter.length, 1);
   assert.equal(notesAfter[0].timestamp, noteCreatedAt); // fixed createdAt
+  assert.equal(notesAfter[0].revision, noteItem.revision);
   assert.equal(notesAfter[0].status, 'handled');
   assert.equal(notesAfter[0].handlingNote, '已完成核对');
   assert.equal(notesAfter[0].laneKey, laneA.key);
+  assert.equal(notesAfter[0].integratedCommit, undefined);
+  assert.equal(notesAfter[0].sourceLaneKey, undefined);
 
   db.close();
 });

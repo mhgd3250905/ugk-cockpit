@@ -1,5 +1,15 @@
 # 本机服务数据一致性与故障恢复
 
+## alpha.67 本机更新与数据核对（2026-10-03）
+
+开放 PR 提醒和回归整理的本机候选通过完整门禁：141 个文件、921 项 / 914 通过 / 7 项平台跳过 / 0 失败，退出码 0，23.21 分钟；包括 Phase 0，没有重复运行独立入口。网页正式构建 2615 模块通过，保留原有大 chunk 提示。具体候选指纹、裁撤映射及验证边界见[测试整理记录](TEST_SUITE_CLEANUP.md)和[阶段记录](PHASE1_VERTICAL_SLICE.md)。
+
+更新前从正式库 `VACUUM INTO` 保存一致性备份 `.data/service/backups/before-alpha67-2026-10-03T13-46-12.917Z.db`，源库与备份 schema 31、完整性 `ok`、外键错误 0，12 条项目记录、11 个可见。先对旧服务 PID 40112 发起真实 HTTP 平滑关停并等待退出，再构建网页。使用原 `.data/service`，以 `launch-cockpit.ps1 -RepoDirectory E:/AII/ugk-cockpit -DataDirectory E:/AII/ugk-cockpit/.data/service -SkipBuild -NoPause -TimeoutSeconds 180` 隐藏启动新服务；新日志目录为 `.data/service/logs/pr-reminder-alpha67-20261003-220754`，包装 PowerShell PID 23044 正常退出。
+
+14:08 UTC 核对 `/health` 为 alpha.67，新服务 PID 56308；再次核对正式库及实际服务的全部 11 个项目详情，12 个项目 ID 及可见项目 ID 均与更新前一致，schema 仍为 31、完整性 `ok`、外键错误 0。`ugk_work_context` 在重启前后均返回原会话 `session_6ca84f6b88abea9e26dc204f33758878`、revision 136、active / bound / canContinue，聊天归属没有依赖进程存活。四条既有失联旧审阅路径仍保留为 retry，启动核对如实提示，未当作本轮新增异常处理。
+
+内嵌浏览器已切换到正式端 `127.0.0.1:41737`，实际展开 PR #30、#31；正式端沿用自身暗色偏好，没有套用预览端亮色设置。隔离预览 PID 50096 已平滑停止，预览数据库没有覆盖正式数据。原项目仓库内容、接力记录和已安装宿主插件保留；本轮未重新 init、清库、重新添加项目或创建发布标签。浏览器证据见 [design-qa.md](../design-qa.md)。
+
 ## 简约界面源码收束与部署边界（2026-10-02）
 
 简约总览及详情局部改动已通过独立审核、完整门禁并快进合入本地 `main` 的 `67e54f8`，开发版本继续为 alpha.64。2026-10-01 的界面验收使用既有正式本地服务，深浅主题、所选工作线和弹窗交互经只读核对，11 个已有项目及全部详情读取成功；这不是另一次启动、数据库迁移或宿主插件更新的证明。具体视觉与数据读取证据见 [design-qa.md](../design-qa.md)，源码及门禁边界见[分支审核记录](MINIMAL_UI_BRANCH_REVIEW_2026_10_02.md)。

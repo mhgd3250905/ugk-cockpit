@@ -197,6 +197,9 @@ test('entry tools fall back to declaredWorkspace when the bridge cwd is unusable
 });
 
 test('the stdio gate admits declaredWorkspace only on the four entry tools', () => {
+  const init = TOOLS.find((tool) => tool.name === 'ugk_work_init');
+  assert.ok(init, 'ugk_work_init must be published');
+  assert.deepEqual(init.inputSchema.required, ['initCode', 'clientRequestId', 'currentTask', 'currentState']);
   const entryTools = new Set(['ugk_work_context', 'ugk_work_init', 'ugk_work_resume', 'ugk_work_takeover']);
   for (const tool of TOOLS) {
     const hasField = Boolean(tool.inputSchema?.properties?.declaredWorkspace);

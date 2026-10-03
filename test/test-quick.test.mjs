@@ -8,7 +8,7 @@ import { QUICK_TEST_FILES, runQuickTests } from '../scripts/run-quick-tests.mjs'
 
 test('quick selects existing files once with process isolation; full retains automatic discovery and argument forwarding', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.scripts.test, 'node --test --test-concurrency=1');
+  assert.equal(pkg.scripts.test, 'node --test --test-concurrency=2');
   assert.equal(pkg.scripts.pretest, 'node scripts/check-test-suite.mjs .');
   let calls = 0;
   const status = runQuickTests({ log() {}, run(executable, args, options) {
@@ -32,7 +32,7 @@ test('quick preserves failed test exits and rejects spawn failures or signal ter
   assert.throws(() => invoke({ status: null, signal: 'SIGTERM' }), /SIGTERM/);
 });
 
-test('two native Node shards discover every fixture once, including a newly added file', (t) => {
+test('two native Node shards discover every fixture once and a failed worker fails the full runner', (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ugk-shard-check-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(path.join(root, 'scripts/test-support'), { recursive: true });
@@ -49,7 +49,7 @@ test('two native Node shards discover every fixture once, including a newly adde
   // This is a new runner, not a child test worker of the current runner.
   delete env.NODE_TEST_CONTEXT;
   for (const shard of ['1/2', '2/2']) {
-    const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1', `--test-shard=${shard}`, '--test-reporter=tap'], {
+    const result = spawnSync(process.execPath, ['--test', '--test-concurrency=2', `--test-shard=${shard}`, '--test-reporter=tap'], {
       cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 10000,
     });
     assert.equal(result.status, 0, result.stderr || result.error?.message);
@@ -59,4 +59,11 @@ test('two native Node shards discover every fixture once, including a newly adde
   }
   assert.equal(seen.length, 5);
   assert.equal(new Set(seen).size, 5);
+  writeFileSync(path.join(root, 'failure.test.mjs'),
+    "import test from 'node:test'; import assert from 'node:assert/strict'; test('intentional worker failure', () => assert.fail('gate must fail'));\n");
+  const failed = spawnSync(process.execPath, ['--test', '--test-concurrency=2', '--test-reporter=tap'], {
+    cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 10000,
+  });
+  assert.equal(failed.status, 1, failed.stderr || failed.error?.message);
+  assert.match(failed.stdout, /not ok .*intentional worker failure/);
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -153,6 +153,7 @@ test('delivery index lock release never masks the caller outcome', (t) => {
 
   const lock = acquireDeliveryIndexLock(indexPath, 'audit-command');
   assert.equal(releaseDeliveryIndexLock(lock), true);
+  assert.throws(() => statSync(lock.lockPath), { code: 'ENOENT' });
   // Round trip: a released lock can be acquired again in the same process.
   const again = acquireDeliveryIndexLock(indexPath, 'audit-command-2');
   assert.equal(releaseDeliveryIndexLock(again), true);

@@ -36,3 +36,52 @@ test('missing copy instruction does not overwrite the clipboard with an empty or
   }
   assert.equal(writes, 0);
 });
+
+test('a clipboard promise that never settles returns manual-copy feedback at the opted-in deadline', { timeout: 1000 }, async () => {
+  let written;
+  assert.equal(await copyNoteText('完整审核推进指令\n保留全部项目身份', {
+    clipboard: { writeText: (text) => { written = text; return new Promise(() => {}); } },
+    document: null,
+    timeoutMs: 10,
+  }), false);
+  assert.equal(written, '完整审核推进指令\n保留全部项目身份');
+});
+
+test('a deadline still reports success only when clipboard completion is confirmed and rejection remains failure', { timeout: 1000 }, async () => {
+  let complete;
+  let settled = false;
+  const pending = copyNoteText('完整指令', {
+    clipboard: { writeText: () => new Promise((resolve) => { complete = resolve; }) },
+    document: null,
+    timeoutMs: 500,
+  }).then((value) => { settled = true; return value; });
+  await Promise.resolve();
+  assert.equal(settled, false);
+  complete();
+  assert.equal(await pending, true);
+  assert.equal(await copyNoteText('完整指令', {
+    clipboard: { writeText: async () => { throw new DOMException('Denied', 'NotAllowedError'); } },
+    document: null,
+    timeoutMs: 10,
+  }), false);
+});
+
+test('timeout selection fallback retains the full instruction and never reports a rejected selection as success', { timeout: 1000 }, async () => {
+  const text = '完整指令\n项目、仓库与每项 PR 的身份';
+  let selected;
+  let removed = false;
+  const textarea = { style: {}, focus() {}, select() { selected = this.value; }, remove() { removed = true; } };
+  assert.equal(await copyNoteText(text, {
+    clipboard: { writeText: () => new Promise(() => {}) },
+    document: {
+      body: { append() {} },
+      activeElement: null,
+      getSelection: () => null,
+      createElement: () => textarea,
+      execCommand: () => false,
+    },
+    timeoutMs: 10,
+  }), false);
+  assert.equal(selected, text);
+  assert.equal(removed, true);
+});

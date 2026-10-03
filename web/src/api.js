@@ -7,6 +7,7 @@ const CLIENT_ID_PATTERN = /^[a-zA-Z0-9_-]{16,128}$/;
 // until the browser's per-origin connection limit blocks every user action.
 const DEFAULT_TIMEOUT_MS = 15_000;
 const SESSION_TIMEOUT_MS = 10_000;
+export const PULL_REQUEST_CHECK_TIMEOUT_MS = 30_000;
 
 // The native folder picker waits for a human: the service allows 120s before it
 // gives up on the helper. A global request deadline shorter than that would
@@ -20,7 +21,11 @@ const LONG_OPERATION_TIMEOUT_MS = {
 
 function timeoutFor(path) {
   try {
-    return LONG_OPERATION_TIMEOUT_MS[new URL(path, 'http://127.0.0.1').pathname] ?? DEFAULT_TIMEOUT_MS;
+    const pathname = new URL(path, 'http://127.0.0.1').pathname;
+    // A foreground PR check can wait for one bounded background observation
+    // before its own bounded query. Normal dashboard polling remains fast.
+    if (/^\/api\/v1\/projects\/[^/]+\/pull-requests$/.test(pathname)) return PULL_REQUEST_CHECK_TIMEOUT_MS;
+    return LONG_OPERATION_TIMEOUT_MS[pathname] ?? DEFAULT_TIMEOUT_MS;
   } catch {
     return DEFAULT_TIMEOUT_MS;
   }

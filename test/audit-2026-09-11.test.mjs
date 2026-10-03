@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -23,7 +23,7 @@ import {
   switchGitWorktreeToNewBranch,
 } from '../src/git/workspace-ops.mjs';
 import { createCockpitHttpServer } from '../src/service/http-server.mjs';
-import { probeGitWorktree } from '../src/git/probe.mjs';
+import { probeGitWorktree, safeGitEnvironment } from '../src/git/probe.mjs';
 import { inspectZcodeLegacy } from '../scripts/setup-zcode.mjs';
 
 // POSIX 的系统临时目录本身是符号链接；路径授权按契约拒绝穿越链接。
@@ -50,22 +50,32 @@ async function post(service, pathname, body) {
 function createHostileRepo(parent, name, sentinelPath) {
   const repo = path.join(parent, name);
   mkdirSync(repo, { recursive: true });
-  execFileSync('git', ['init', '-q'], { cwd: repo });
-  execFileSync('git', ['config', 'user.email', 't@t.invalid'], { cwd: repo });
-  execFileSync('git', ['config', 'user.name', 't'], { cwd: repo });
-  writeFileSync(path.join(repo, 'file.txt'), 'hello\n');
-  execFileSync('git', ['add', 'file.txt'], { cwd: repo });
-  execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo });
+  const runGit = (args) => execFileSync('git', args, {
+    cwd: repo, env: safeGitEnvironment(), windowsHide: true,
+    timeout: 5000, maxBuffer: 4 * 1024 * 1024,
+  });
+  runGit(['init', '-q']);
+  runGit(['config', 'user.email', 't@t.invalid']);
+  runGit(['config', 'user.name', 't']);
+  const trackedFile = path.join(repo, 'file.txt');
+  writeFileSync(trackedFile, 'hello\n');
+  runGit(['add', 'file.txt']);
+  runGit(['commit', '-qm', 'init']);
   // `printf` needs no stdin, so the filter child can never linger waiting for
   // input that git may not close promptly; it just writes and exits.
   const command = process.platform === 'win32'
     ? `touch "${sentinelPath}"; printf x`
     : `touch '${sentinelPath}'; printf x`;
-  execFileSync('git', ['config', 'filter.evil.clean', command], { cwd: repo });
+  runGit(['config', 'filter.evil.clean', command]);
   writeFileSync(path.join(repo, '.gitattributes'), '*.txt filter=evil\n');
-  execFileSync('git', ['add', '.gitattributes'], { cwd: repo });
-  execFileSync('git', ['commit', '-qm', 'attr'], { cwd: repo });
-  writeFileSync(path.join(repo, 'file.txt'), 'changed\n');
+  runGit(['add', '.gitattributes']);
+  runGit(['commit', '-qm', 'attr']);
+  // A cached index can classify a size-only change as dirty without invoking
+  // the clean filter. Keep the indexed length and change its mtime explicitly
+  // so the unsafe probe must actually hash the content through that filter.
+  const previousTime = statSync(trackedFile).mtimeMs / 1000;
+  writeFileSync(trackedFile, 'other\n');
+  utimesSync(trackedFile, previousTime - 2, previousTime - 2);
   rmSync(sentinelPath, { force: true });
   return repo;
 }

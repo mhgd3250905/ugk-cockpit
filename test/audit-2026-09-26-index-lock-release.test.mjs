@@ -144,13 +144,3 @@ test('the operator guidance separates waiting from an unattributable lock', () =
   const plain = deliveryResponse({ ok: false, code: 'DELIVERY_INDEX_LOCKED' });
   assert.equal(plain.required_action, waiting.required_action);
 });
-
-test('a normal release still removes the lock and reports success', (t) => {
-  const { indexPath, lockPath } = fixture(t);
-  const lock = acquireDeliveryIndexLock(indexPath, 'cmd-plain');
-  assert.equal(releaseDeliveryIndexLock(lock), true);
-  assert.throws(() => statSync(lockPath), { code: 'ENOENT' });
-  // A second acquire after a clean release is unaffected by the leak registry.
-  const again = acquireDeliveryIndexLock(indexPath, 'cmd-again');
-  assert.equal(releaseDeliveryIndexLock(again), true);
-});

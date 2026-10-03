@@ -3,13 +3,31 @@
 export async function copyNoteText(text, {
   clipboard = globalThis.navigator?.clipboard,
   document = globalThis.document,
+  timeoutMs,
 } = {}) {
   if (typeof text !== 'string' || !text.trim()) {
     throw new Error('缺少完整说明，请刷新后重试。');
   }
   try {
     if (clipboard?.writeText) {
-      await clipboard.writeText(text);
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        // Some embedded browsers leave a clipboard request pending indefinitely.
+        // Only callers that opt in use a deadline; completion is still required
+        // to report success, and a timeout falls through to selection copying.
+        let timer;
+        try {
+          await Promise.race([
+            clipboard.writeText(text),
+            new Promise((resolve, reject) => {
+              timer = setTimeout(() => reject(new Error('Clipboard write timed out.')), timeoutMs);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        await clipboard.writeText(text);
+      }
       return true;
     }
   } catch {

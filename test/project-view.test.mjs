@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   PROJECT_VIEW_STORAGE_KEY,
-  normalizeProjectView,
   readProjectView,
   saveProjectView,
 } from '../web/src/project-view.mjs';
@@ -17,7 +16,7 @@ function memoryStorage(initial = {}) {
     writes,
     getItem(key) {
       reads.push(key);
-      return values.get(key) ?? null;
+      return values.has(key) ? values.get(key) : null;
     },
     setItem(key, value) {
       writes.push([key, value]);
@@ -37,16 +36,12 @@ function withWindow(value, callback) {
   }
 }
 
-test('project display preference accepts only cards and list with a cards fallback', () => {
-  assert.equal(PROJECT_VIEW_STORAGE_KEY, 'ugk-cockpit-project-view');
-  assert.equal(normalizeProjectView('list'), 'list');
-  for (const value of ['cards', '', 'grid', 'LIST', null, undefined, false, 1, {}]) {
-    assert.equal(normalizeProjectView(value), 'cards');
-  }
-});
-
 test('project display preference reads saved values and safely normalizes old or invalid data', () => {
-  for (const [value, expected] of [['list', 'list'], ['cards', 'cards'], ['invalid', 'cards'], [null, 'cards']]) {
+  for (const [value, expected] of [
+    ['list', 'list'], ['cards', 'cards'], ['', 'cards'], ['grid', 'cards'],
+    ['LIST', 'cards'], ['invalid', 'cards'], [null, 'cards'], [undefined, 'cards'],
+    [false, 'cards'], [1, 'cards'], [{}, 'cards'],
+  ]) {
     const storage = memoryStorage({ [PROJECT_VIEW_STORAGE_KEY]: value });
     assert.equal(readProjectView(storage), expected);
     assert.deepEqual(storage.reads, [PROJECT_VIEW_STORAGE_KEY]);
@@ -68,6 +63,7 @@ test('project display choice survives a fresh preference read after switching ei
 });
 
 test('project display storage remains independent of theme, client identity and actions', () => {
+  assert.equal(PROJECT_VIEW_STORAGE_KEY, 'ugk-cockpit-project-view');
   const existing = {
     'ugk-cockpit-theme': 'light',
     'ugk-cockpit-client': 'existing-client',

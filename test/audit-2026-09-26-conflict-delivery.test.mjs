@@ -94,7 +94,7 @@ async function unmergedPaths(repo) {
   return [...paths];
 }
 
-test('the fixture conflicts without leaving any marker file behind', async (t) => {
+test('an unresolved conflict with no marker file is refused before delivery', async (t) => {
   const { repo, target } = await conflictedFixture(t);
   assert.deepEqual(await unmergedPaths(repo), ['file.txt']);
   assert.match(readFileSync(target, 'utf8'), /<{7} /u);
@@ -105,10 +105,6 @@ test('the fixture conflicts without leaving any marker file behind', async (t) =
   }
   const status = await git(repo, ['status', '--porcelain=v1']);
   assert.equal(status, 'UU file.txt');
-});
-
-test('an unresolved conflict with no marker file is refused before delivery', async (t) => {
-  const { repo, target } = await conflictedFixture(t);
   const headBefore = await git(repo, ['rev-parse', 'HEAD']);
   const markersBefore = readFileSync(target, 'utf8');
 

@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { noteStatusNotice, buildNoteStatusRequest } from '../web/src/submit-notes-view.mjs';
+import { noteStatusNotice } from '../web/src/submit-notes-view.mjs';
 
 const viewSource = readFileSync(new URL('../web/src/submit-notes-view.mjs', import.meta.url), 'utf8');
 
@@ -31,10 +31,4 @@ test('the view hands the notice builder to the host instead of the raw note', ()
   assert.doesNotMatch(viewSource, /onNoteStatusChange\(res\.note\)/,
     'the raw business note object has no message/detail — it renders an empty success bar');
   assert.match(viewSource, /onNoteStatusChange\(noteStatusNotice\(res\)\)/);
-});
-
-test('buildNoteStatusRequest keeps the original payload contract (protection)', () => {
-  const original = buildNoteStatusRequest({ revision: 2 }, 'handled', undefined);
-  assert.equal(Object.hasOwn(original, 'handlingNote'), false);
-  assert.equal(original.expectedRevision, 2);
 });

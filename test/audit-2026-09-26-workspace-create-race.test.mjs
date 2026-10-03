@@ -178,34 +178,3 @@ test('a same-id retry with a different body is refused, not run twice', async (t
   assert.equal((await running).ok, true);
   db.close();
 });
-
-test('a genuine replay after completion still returns the frozen result', async (t) => {
-  const { db, repoDir, binding, grant } = fixture(t);
-  const branch = generateStableBranchName('proj-1', 'cmd-replay');
-  let created = false;
-  const options = {
-    probe: async (target) => {
-      if (target === repoDir) return observation(repoDir, { isMain: true, branch: 'main' });
-      if (!created) throw Object.assign(new Error('not a git repository'), { code: 128 });
-      return observation(binding.candidateReal, { isMain: false, branch });
-    },
-    createGitWorktree: async () => { created = true; },
-    checkBranchExists: async () => false,
-    assertRepositoryAllowed: async () => {},
-  };
-  const request = {
-    commandId: 'cmd-replay',
-    projectId: 'proj-1',
-    name: 'replayed',
-    grantId: grant.grantId,
-    principalHash: 'principal-user-1',
-    expectedBaseHead: 'head-1',
-  };
-  const first = await createDevelopmentWorkspace(db, request, options);
-  assert.equal(first.ok, true, JSON.stringify(first));
-  const replay = await createDevelopmentWorkspace(db, request, options);
-  assert.equal(replay.ok, true);
-  assert.equal(replay.spaceId, first.spaceId);
-  assert.equal(replay.canonicalPath, first.canonicalPath);
-  db.close();
-});

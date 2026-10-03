@@ -49,9 +49,17 @@ async function fixture(t) {
   const registered = registerProject(db,{commandId:'register',name:'Fixture',authorizedRoot:main,observation:await probeGitWorktree(main)});
   const closers = [];
   t.after(async () => { for (const close of closers) await close(); db.close(); rmSync(root,{recursive:true,force:true}); });
-  const register = async () => registerDeliveryLocation(db,{observation:await probeGitWorktree(source),authorizedRoot:source});
+  let initialRegistration;
+  // Keep registration admission tests real, but reuse their source ID when
+  // preparing later deliveries. prepareDelivery re-observes both repositories
+  // and current contents itself; registering again adds no coverage to that.
+  const register = async () => {
+    const registration = await registerDeliveryLocation(db,{observation:await probeGitWorktree(source),authorizedRoot:source});
+    initialRegistration ??= Promise.resolve(registration);
+    return registration;
+  };
   const preflight = async (files, commandId='preflight') => {
-    const registration = await register();
+    const registration = await (initialRegistration ??= register());
     return prepareDelivery(db,{commandId,sourceId:registration.id,...(files === undefined ? {} : {files})});
   };
   const submit = (preflightId, commandId='submit', options={}) => submitDelivery(db,{commandId,preflightId,summary:'完成外部分支任务',mcpWorkingDirectory:source},options);
@@ -288,10 +296,15 @@ test('a corrupt retained preflight row cannot wedge future preflights', async (t
     (id,command_id,source_id,session_id,session_revision,inspection_json,created_at,expires_at)
     VALUES ('corrupt-row','corrupt-cmd',?,NULL,NULL,'{not-json',?,?)`)
     .run(registration.id, nowIso, Date.now() - 1);
+  const poison = f.db.prepare('SELECT * FROM delivery_preflights WHERE id = ?').get('corrupt-row');
 
   writeFileSync(path.join(f.source, 'feature.txt'), 'feature\n');
   const result = await f.preflight(['feature.txt'], 'after-poison');
   assert.equal(result.ready, true, JSON.stringify(result));
-  const submit = await f.submit(result.preflightId);
-  assert.equal(submit.ok, true, JSON.stringify(submit));
+  assert.ok(result.preflightId);
+  const retained = f.db.prepare('SELECT inspection_json FROM delivery_preflights WHERE id = ?').get(result.preflightId);
+  assert.ok(retained);
+  assert.deepEqual(JSON.parse(retained.inspection_json).files, ['feature.txt']);
+  assert.equal(f.db.prepare('SELECT state FROM commands WHERE id = ?').get('after-poison').state, 'committed');
+  assert.deepEqual(f.db.prepare('SELECT * FROM delivery_preflights WHERE id = ?').get('corrupt-row'), poison);
 });

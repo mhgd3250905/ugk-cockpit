@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, realpathSync, mkdtempSync, readFileSync, rmSync, writeFileSync, openSync, closeSync, ftruncateSync, renameSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import {
 
   inspectDelivery,
@@ -61,16 +61,13 @@ function gitSync(cwd, args) {
   }).trim();
 }
 
-function createDeliveryFixture(t, parent = fixtureTempRoot()) {
-  const root = mkdtempSync(path.join(parent, 'ugk-deliv-test-'));
-  t.after(() => {
-    try {
-      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    } catch {
-      // Ignore Windows file lock cleanup race
-    }
-  });
+let deliveryFixtureSeed;
+after(() => {
+  if (deliveryFixtureSeed) rmSync(deliveryFixtureSeed.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
 
+function createDeliveryFixtureSeed() {
+  const root = mkdtempSync(path.join(fixtureTempRoot(), 'ugk-deliv-seed-'));
   const remoteGit = path.join(root, 'remote.git');
   const targetPath = path.join(root, 'target');
   const sourcePath = path.join(root, 'source');
@@ -90,11 +87,35 @@ function createDeliveryFixture(t, parent = fixtureTempRoot()) {
   gitSync(targetPath, ['push', '-u', 'origin', 'main']);
 
   // 3. Source repo (clone)
-  gitSync(root, ['clone', '-b', 'main', remoteGit, sourcePath]);
+  gitSync(root, ['clone', '--no-hardlinks', '-b', 'main', remoteGit, sourcePath]);
   gitSync(sourcePath, ['config', 'user.name', 'Source Tester']);
   gitSync(sourcePath, ['config', 'user.email', 'source@test.invalid']);
   gitSync(sourcePath, ['checkout', '-b', 'feature/task-1']);
 
+  return { root, remoteGit, targetPath, sourcePath };
+}
+
+function createDeliveryFixture(t, parent = fixtureTempRoot()) {
+  const root = mkdtempSync(path.join(parent, 'ugk-deliv-test-'));
+  t.after(() => {
+    try {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Ignore Windows file lock cleanup race
+    }
+  });
+  deliveryFixtureSeed ??= createDeliveryFixtureSeed();
+  const remoteGit = path.join(root, 'remote.git');
+  const targetPath = path.join(root, 'target');
+  const sourcePath = path.join(root, 'source');
+  // Copy independent repositories, without hardlinks or shared object stores.
+  // Cases still perform every product operation against their own directories;
+  // linked worktrees, unsafe configuration and crash state are created there.
+  cpSync(deliveryFixtureSeed.remoteGit, remoteGit, { recursive: true });
+  cpSync(deliveryFixtureSeed.targetPath, targetPath, { recursive: true });
+  cpSync(deliveryFixtureSeed.sourcePath, sourcePath, { recursive: true });
+  gitSync(targetPath, ['remote', 'set-url', 'origin', remoteGit]);
+  gitSync(sourcePath, ['remote', 'set-url', 'origin', remoteGit]);
   return { root, remoteGit, targetPath, sourcePath };
 }
 
@@ -187,12 +208,12 @@ test('structured conflict paths exclude explanatory text and preserve whitespace
 });
 
 test('author fallback reads only explicit identity keys without global includes', async (t) => {
-  const { root, sourcePath } = createDeliveryFixture(t);
-  gitSync(sourcePath,['config','--unset','user.name']);
-  gitSync(sourcePath,['config','--unset','user.email']);
+  const root = mkdtempSync(path.join(fixtureTempRoot(), 'ugk-deliv-author-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  gitSync(root, ['init', '-b', 'main']);
   const globalConfigPath = path.join(root,'test-global-config');
   writeFileSync(globalConfigPath,'[user]\nname = Global Test\nemail = global@test.invalid\n[include]\npath = missing-include\n');
-  const identity = await readCommitIdentity(sourcePath,{globalConfigPath});
+  const identity = await readCommitIdentity(root,{globalConfigPath});
   assert.equal(identity.GIT_COMMITTER_NAME,'Global Test');
   assert.equal(identity.GIT_AUTHOR_EMAIL,'global@test.invalid');
 });

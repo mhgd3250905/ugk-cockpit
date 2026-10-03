@@ -69,6 +69,7 @@ import { WorkContext } from './work-context.jsx';
 import { ManualRecordAction } from './manual-record-action.jsx';
 import { createConversationControlState } from './conversation-control-state.mjs';
 import { RemoveProjectAction } from './remove-project-action.jsx';
+import { ProjectPullRequestLoading, ProjectPullRequestNotice, PullRequestReviewDialog } from './project-pull-requests.jsx';
 import './styles.css';
 import './workbench.css';
 import './project-experience.css';
@@ -705,6 +706,7 @@ function App() {
   const [sessionDiagnostics, setSessionDiagnostics] = useState(null);
   const [sessionDiagnosticsLoading, setSessionDiagnosticsLoading] = useState(false);
   const [editingProject, setEditingProject] = useState(null);
+  const [pullRequestReviewProject, setPullRequestReviewProject] = useState(null);
   const [spaceAction, setSpaceAction] = useState(null);
   const [pendingWorkspaceActions, setPendingWorkspaceActions] = useState(
     initialWorkspaceActionState.records,
@@ -1769,6 +1771,22 @@ function App() {
 
   const projects = dashboard?.projects ?? [];
 
+  function updateProjectPullRequests(projectId, pullRequests) {
+    setDashboard((previous) => previous ? {
+      ...previous,
+      projects: previous.projects?.map((project) => project.id === projectId ? { ...project, pullRequests } : project),
+      archivedProjects: previous.archivedProjects?.map((project) => project.id === projectId ? { ...project, pullRequests } : project),
+    } : previous);
+    setProjectDetail((previous) => {
+      if (!previous || previous.seed.id !== projectId) return previous;
+      return {
+        ...previous,
+        seed: { ...previous.seed, pullRequests },
+        data: previous.data ? { ...previous.data, project: { ...previous.data.project, pullRequests } } : previous.data,
+      };
+    });
+  }
+
   const stats = useMemo(() => {
     const total = projects.length;
     let attentionCount = 0;
@@ -1857,6 +1875,7 @@ function App() {
             diagnosticsLoading={sessionDiagnosticsLoading}
             onEdit={(projectToEdit) => setEditingProject(projectToEdit)}
             onConfirmProjectLocation={(projectToConfirm) => confirmProjectLocationFlow(projectToConfirm)}
+            onReviewPullRequests={setPullRequestReviewProject}
           />
         ) : (
           <>
@@ -1893,6 +1912,7 @@ function App() {
                               view={projectView}
                               onAction={handleProjectAction}
                               onOpen={openProjectDetail}
+                              onReviewPullRequests={setPullRequestReviewProject}
                             />
                           ))}
                         </div>
@@ -1962,6 +1982,16 @@ function App() {
           project={editingProject}
           onClose={() => setEditingProject(null)}
           onSave={saveProjectEdit}
+        />
+      )}
+
+      {pullRequestReviewProject && (
+        <PullRequestReviewDialog
+          key={pullRequestReviewProject.id}
+          project={pullRequestReviewProject}
+          api={api}
+          onSnapshot={updateProjectPullRequests}
+          onClose={() => setPullRequestReviewProject(null)}
         />
       )}
 
@@ -2042,7 +2072,7 @@ function EmptyState({ busy, onChoose }) {
   );
 }
 
-function ProjectCard({ project, view = 'cards', onAction, onOpen }) {
+function ProjectCard({ project, view = 'cards', onAction, onOpen, onReviewPullRequests }) {
   const statusReason = getProjectStatusReason(project);
   const copy = STATUS[statusReason] ?? STATUS.ready_to_start;
   const actionLabel = getActionLabel(statusReason);
@@ -2088,7 +2118,7 @@ function ProjectCard({ project, view = 'cards', onAction, onOpen }) {
 
         <div className="card-name-row">
           <ProjectAvatar project={project} avatarUrl={avatarUrl} size={view === 'list' ? 36 : 40} />
-          <div className="card-title-line"><h4 className="card-name" title={project.name}>{project.name}</h4><AgentPlatformBadge agent={agent} id={`project-platform-${project.id}`} /></div>
+          <div className="card-title-line"><h4 className="card-name" title={project.name}>{project.name}</h4><AgentPlatformBadge agent={agent} id={`project-platform-${project.id}`} /><ProjectPullRequestLoading snapshot={project.pullRequests} /></div>
         </div>
         {showStage && (
           <Badge variant="soft" size="sm" className="stat-neutral card-stage-badge">
@@ -2099,6 +2129,8 @@ function ProjectCard({ project, view = 'cards', onAction, onOpen }) {
         {theme === 'attention' && <p className="card-impact">{copy.detail}</p>}
         <WorkbenchIcon name="chevron" className="card-open-chevron" />
       </button>
+
+      <ProjectPullRequestNotice project={project} onReview={onReviewPullRequests} />
 
       <footer className="card-foot">
         {isDisabled ? (
@@ -2120,7 +2152,7 @@ function ProjectCard({ project, view = 'cards', onAction, onOpen }) {
   );
 }
 
-function ProjectDetailPage({ state, projectId, invalidRoute, onBack, onRetry, onLoadOlder, busy, onCreateSpace, onAssignSpace, onReuseSpace, onRemoveSpace, pendingWorkspaceActions, workspaceActionStorageError, onRecoverWorkspaceAction, onCopyReviewPrompt, onNoteStatusChange, onRecordsChanged, onLoadDiagnostics, diagnostics, diagnosticsLoading, onEdit, onConfirmProjectLocation }) {
+function ProjectDetailPage({ state, projectId, invalidRoute, onBack, onRetry, onLoadOlder, busy, onCreateSpace, onAssignSpace, onReuseSpace, onRemoveSpace, pendingWorkspaceActions, workspaceActionStorageError, onRecoverWorkspaceAction, onCopyReviewPrompt, onNoteStatusChange, onRecordsChanged, onLoadDiagnostics, diagnostics, diagnosticsLoading, onEdit, onConfirmProjectLocation, onReviewPullRequests }) {
   const titleRef = useRef(null);
   const workContextRef = useRef(null);
   const sessionTriggerRef = useRef(null);
@@ -2178,6 +2210,7 @@ function ProjectDetailPage({ state, projectId, invalidRoute, onBack, onRetry, on
                   {state?.data?.workLineContexts?.find((context) => context.laneKey === 'main')?.currentAgent && <AgentPlatformBadge agent={state.data.workLineContexts.find((context) => context.laneKey === 'main').currentAgent} />}
                 </div>
                 <div className="detail-header-actions">
+                  {!invalidRoute && !project.archivedAt && <ProjectPullRequestLoading snapshot={project.pullRequests} />}
                   {state?.data && <Button ref={sessionTriggerRef} variant="primary" size="sm" aria-haspopup="dialog" disabled={Boolean(state.loading)} onClick={() => workContextRef.current?.openSessions(sessionTriggerRef.current)}><WorkbenchIcon name="arrow" size={16} />会话与接手</Button>}
                   {(state?.data || (onEdit && !invalidRoute)) && <details className="project-more-actions"><summary><WorkbenchIcon name="settings" size={16} />项目设置<WorkbenchIcon name="chevron" size={14} /></summary><div>
                     {onEdit && !invalidRoute && <Button variant="soft" size="sm" onClick={() => onEdit({ ...project, id: effectiveProjectId })} disabled={busy}>编辑项目</Button>}
@@ -2200,6 +2233,8 @@ function ProjectDetailPage({ state, projectId, invalidRoute, onBack, onRetry, on
           </div>
         </div>
       </header>
+
+      {state?.data && !invalidRoute && <ProjectPullRequestNotice project={project} onReview={onReviewPullRequests} />}
 
       <div className="project-detail-content">
         {invalidRoute ? (

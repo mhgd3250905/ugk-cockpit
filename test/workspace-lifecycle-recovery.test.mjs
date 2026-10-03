@@ -432,7 +432,11 @@ for (const kind of ['remove', 'reuse']) {
     assert.equal(f.db.prepare('PRAGMA foreign_key_check').all().length, 0);
     removeWorkspaceActionRecord(restored, storage);
     assert.deepEqual(readWorkspaceActionRecords(storage), []);
-    restarted.child.kill('SIGKILL');
-    await restarted.exit;
+    // The first worker is the crash boundary. The recovered worker has already
+    // proved replay safety; drain its background observations before cleanup.
+    assert.deepEqual(await newPageApi('/api/v1/service/shutdown', {
+      method: 'POST', body: JSON.stringify({ userConfirmed: true }),
+    }), { ok: true, status: 'stopping' });
+    assert.equal((await restarted.exit).code, 0);
   });
 }
