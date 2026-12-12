@@ -179,7 +179,7 @@ export async function pushSubmissionBranch(worktreePath, {
       },
     );
   } catch (error) {
-    if (error?.beforeWriteRefused) throw error;
+    if (error?.beforeWriteRefused || error?.code === 'GIT_COMMAND_TIMEOUT') throw error;
     // Node includes the entire git argv (now including the URL) in its error.
     throw Object.assign(new Error('Git push could not be confirmed.'), { code: 'PUSH_FAILED' });
   }

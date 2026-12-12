@@ -153,6 +153,18 @@ function reviewResponseForSession(response, request) {
   };
 }
 
+// Only merge-base exit 1 proves non-ancestry. A failed probe must neither
+// reject a review nor turn a resumable plan into a permanent refusal.
+async function checkAncestry(cwd, target, source, options) {
+  try {
+    return await (options.isCommitDescendant ?? isCommitDescendant)(cwd, target, source);
+  } catch (error) {
+    const code = ['GIT_COMMAND_TIMEOUT', 'GIT_BUFFER_LIMIT_EXCEEDED', 'ABORT_ERR'].includes(error?.code)
+      ? error.code : 'INTEGRATION_PROBE_FAILED';
+    throw Object.assign(new Error('Git could not verify the commit relationship.'), { code });
+  }
+}
+
 export async function beginIntegrationReview(db, request = {}, options = {}) {
   const { commandId, sessionId, submissionId, expectedRevision, expectedSubmissionRevision } = request;
   if (![commandId, sessionId, submissionId].every(isNonEmptyString)
@@ -185,16 +197,18 @@ export async function beginIntegrationReview(db, request = {}, options = {}) {
   }
   if (!deliveryReview && main.after.hasChanges) return { ok: false, code: 'MAIN_HAS_CHANGES' };
   if (!deliveryReview) {
-  if (main.after.branch !== submission.targetBranch) return { ok: false, code: 'MAIN_BRANCH_CHANGED' };
-  if (main.after.head !== submission.targetHead) {
-    return { ok: false, code: 'TARGET_HEAD_STALE', currentHead: main.after.head };
-  }
-  const descendant = await (options.isCommitDescendant ?? isCommitDescendant)(
-    binding.project.canonical_path,
-    submission.targetHead,
-    submission.sourceCommit,
-  ).catch(() => false);
-  if (!descendant) return { ok: false, code: 'SOURCE_NOT_FAST_FORWARD' };
+    if (main.after.branch !== submission.targetBranch) return { ok: false, code: 'MAIN_BRANCH_CHANGED' };
+    if (main.after.head !== submission.targetHead) {
+      return { ok: false, code: 'TARGET_HEAD_STALE', currentHead: main.after.head };
+    }
+    try {
+      const descendant = await checkAncestry(
+        binding.project.canonical_path, submission.targetHead, submission.sourceCommit, options,
+      );
+      if (!descendant) return { ok: false, code: 'SOURCE_NOT_FAST_FORWARD' };
+    } catch (error) {
+      return { ok: false, code: error.code, retryable: true };
+    }
   }
 
   options.assertSessionWrite?.(sessionId);
@@ -622,9 +636,7 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
         try { await (options.importReviewedDelivery ?? importReviewedDelivery)(latestSubmission, binding.project); }
         catch (error) { return { ok: false, code: error.code ?? 'DELIVERY_CHECK_FAILED' }; }
       }
-      const ff = await (options.isCommitDescendant ?? isCommitDescendant)(
-        binding.project.canonical_path, attempt.targetHead, attempt.sourceCommit,
-      ).catch(() => false);
+      const ff = await checkAncestry(binding.project.canonical_path, attempt.targetHead, attempt.sourceCommit, options);
       if (!ff) {
         updateAttempt(db, commandId, { state: 'attention', last_error_code: 'SOURCE_NOT_FAST_FORWARD' }, options);
         return { ok: false, code: 'SOURCE_NOT_FAST_FORWARD', humanActionRequired: true };

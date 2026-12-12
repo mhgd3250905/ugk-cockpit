@@ -360,6 +360,12 @@ export const PUBLIC_ERRORS = {
     impact: 'Cockpit 没有依据这份不完整的结果修改代码或记录。',
     requiredAction: '请检查这个工作副本是否产生了异常巨大的 Git 输出（例如未被忽略的巨型日志目录）；处理前不要结束会话或送审，刷新后重新核验。',
   },
+  GIT_COMMAND_TIMEOUT: {
+    status: 503,
+    message: '本地 Git 命令超时，未能确认操作结果。',
+    impact: '后续操作已停止。此前完成的本地保存或远端推送不会自动撤销。',
+    requiredAction: '请检查磁盘和远端连接，刷新代码状态并核对已有提交和推送记录，再按操作回执重试。',
+  },
   GIT_ERROR: {
     status: 503,
     message: '本地 Git 命令返回了无法处理的结果。',
@@ -464,9 +470,9 @@ export const PUBLIC_ERRORS = {
   },
   GIT_ALTERNATE_UNRESOLVED: {
     status: 409,
-    message: '这份代码的 Git 指向了一个定位不到的对象目录。',
-    impact: 'Cockpit 已停止读取，没有修改代码或已有记录。',
-    requiredAction: '请恢复该磁盘或网络位置，或清理 .git/objects/info/alternates 里不再存在的条目，然后重试。',
+    message: '这份代码引用了无法安全核验的 Git 对象目录。',
+    impact: '对象核验已停止，之前已保存的工作仍会保留。',
+    requiredAction: '请检查 .git/objects/info/alternates 并恢复本地对象目录。Windows 不支持在这里引用网络共享路径，请改用完整的本地仓库。',
   },
   FOLDER_GRANT_EXPIRED: {
     status: 409,
@@ -1244,6 +1250,18 @@ export const PUBLIC_ERRORS = {
     message: '要接入主项目的提交号无法作为完整 Git 对象号核验。',
     impact: '平台没有合并、改写或推送主项目代码。',
     requiredAction: '请让开发会话重新送审当前成果并使用它给出的提交号；不要手工填入或截短提交号。',
+  },
+  INTEGRATION_PROBE_FAILED: {
+    status: 503,
+    message: '暂时无法核对主项目和送审版本的关系。',
+    impact: '本次未能确认是否可以合并。已完成的本地操作会保留。',
+    requiredAction: '请检查本地仓库和提交记录，确认两个版本都可读取后用同一请求重试。',
+  },
+  ABORT_ERR: {
+    status: 409,
+    message: '这次操作已取消。',
+    impact: '已停止继续处理。取消前完成的写入不会自动撤销。',
+    requiredAction: '请先核对本地和远端状态，如需继续请用原请求重试。',
   },
   MAIN_FAST_FORWARD_FAILED: {
     status: 409,

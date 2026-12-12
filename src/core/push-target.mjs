@@ -8,7 +8,7 @@ const targetId = (commandId) => `push_target:${commandId}`;
 const TARGET_ERRORS = new Set([
   'PUSH_TARGET_CHANGED', 'PUSH_TARGET_UNVERIFIED', 'PUSH_REMOTE_MISSING', 'PUSH_REMOTE_AMBIGUOUS',
   'UNSAFE_REMOTE_NAME', 'UNSAFE_REMOTE_URL', 'CREDENTIALS_IN_REMOTE_URL',
-  'GIT_BUFFER_LIMIT_EXCEEDED', 'GIT_FILTER_UNSUPPORTED',
+  'GIT_BUFFER_LIMIT_EXCEEDED', 'GIT_COMMAND_TIMEOUT', 'GIT_FILTER_UNSUPPORTED',
 ]);
 
 // A git error can include both the destination and raw command output. Neither

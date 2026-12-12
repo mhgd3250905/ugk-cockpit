@@ -18,13 +18,16 @@ import { registerProject, worktreeIdFor } from '../src/core/projects.mjs';
 import { startWriteRun } from '../src/core/runs.mjs';
 import { createDevelopmentSpace, readDevelopmentSpace } from '../src/core/spaces.mjs';
 import { submitDevelopmentSpace } from '../src/core/submission-service.mjs';
-import { probeGitWorktree } from '../src/git/probe.mjs';
+import { probeGitWorktree, safeGitEnvironment } from '../src/git/probe.mjs';
 import { pushIntegratedMain } from '../src/git/integration-ops.mjs';
 import { appendProgressEvent } from '../src/core/assignments.mjs';
 import { createRelay, resumeRelay } from '../src/core/relays.mjs';
 
+// Match the service's Git configuration even when a Windows runner defaults
+// to CRLF. Otherwise a checkout can look dirty once the index stat cache expires.
 const git = (cwd, args) => execFileSync('git', args, {
   cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  env: safeGitEnvironment(), timeout: 30_000, maxBuffer: 1024 * 1024,
 }).trim();
 
 function snapshot(observation) {
@@ -216,6 +219,16 @@ test('transfer freeze prevents merge and subsequent push at write boundaries', a
 
 test('main session claims, reviews, fast-forwards, pushes, receipts, and replays idempotently', async (t) => {
   const f = await fixture(t);
+  const timedOut = {
+    isCommitDescendant: async () => { throw Object.assign(new Error('deadline'), { code: 'GIT_COMMAND_TIMEOUT' }); },
+  };
+  const interruptedReview = await beginIntegrationReview(f.db, {
+    commandId: 'begin-review', sessionId: 'session-main', submissionId: f.submissionId,
+    expectedRevision: 2, expectedSubmissionRevision: 0,
+  }, timedOut);
+  assert.equal(interruptedReview.code, 'GIT_COMMAND_TIMEOUT');
+  assert.equal(interruptedReview.retryable, true);
+  assert.equal(readSubmission(f.db, f.submissionId).status, 'pending');
   const { begun, reviewed } = await approve(f);
   const reviewReplay = await recordSessionIntegrationReview(f.db, {
     commandId: 'record-review',
@@ -244,6 +257,12 @@ test('main session claims, reviews, fast-forwards, pushes, receipts, and replays
     expectedClaimRevision: reviewed.claimRevision,
     summary: '审核通过并接入主项目',
   };
+  const interruptedMerge = await mergeApprovedSubmission(f.db, request, timedOut);
+  assert.equal(interruptedMerge.code, 'GIT_COMMAND_TIMEOUT');
+  assert.equal(interruptedMerge.retryable, true);
+  assert.equal(interruptedMerge.localIntegrated, false);
+  assert.equal(interruptedMerge.pushed, false);
+  assert.equal(readIntegrationAttempt(f.db, request.commandId).state, 'prepared');
   const merged = await mergeApprovedSubmission(f.db, request);
   assert.equal(merged.ok, true, JSON.stringify(merged));
   assert.equal(merged.localIntegrated, true);
@@ -494,6 +513,7 @@ test('an unrelated descendant after approval is not an authorized integration', 
   const f = await approvedMerge(t);
   git(f.mainPath, ['merge', '--ff-only', f.sourceCommit]);
   git(f.mainPath, ['commit', '--allow-empty', '-m', 'not reviewed']);
+  assert.equal(readFileSync(path.join(f.mainPath, 'feature.txt'), 'utf8'), 'ready\n');
   const result = await mergeApprovedSubmission(f.db, f.request);
   assert.equal(f.remoteHead(), f.base);
   assert.equal(result.code, 'TARGET_HEAD_STALE');

@@ -10,7 +10,7 @@ import { authorizeExistingPath, revalidateAuthorizedPath } from '../core/path-gu
 import { createDeliveryCache, assertDeliveryCache, discardDeliveryCache } from '../core/delivery-cache.mjs';
 import { remoteAuthArguments } from './remote-auth.mjs';
 import { acquireDeliveryIndexLock, assertDeliveryIndexLock, releaseDeliveryIndexLock } from './delivery-index-lock.mjs';
-import { assertSafeRemoteName, SAFE_GIT_PREFIX, safeGitEnvironment as hardenedGitEnvironment } from './probe.mjs';
+import { assertSafeRemoteName, checkGitCommandTimeout, SAFE_GIT_PREFIX, safeGitEnvironment as hardenedGitEnvironment } from './probe.mjs';
 import {
   findHostileRepositoryConfiguration,
   repositoryConfigurationError,
@@ -55,26 +55,14 @@ export function safeGitEnvironment(extraEnv = {}) {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024;
 
-function execFileWithInput(file, args, options, input) {
-  return new Promise((resolve, reject) => {
-    const child = execFile(file, args, options, (error, stdout, stderr) => {
-      if (error) {
-        reject(Object.assign(error, { stdout, stderr }));
-      } else {
-        resolve({ stdout, stderr });
-      }
-    });
-    // git exits early on some failures; consuming stdin errors keeps the
-    // original exit-code error as the reported failure instead of EPIPE.
-    child.stdin.on('error', () => {});
-    child.stdin.end(input);
-  });
-}
-
-export async function runGit(cwd, args, { env = {}, timeoutMs = DEFAULT_TIMEOUT_MS, maxBuffer = DEFAULT_MAX_BUFFER, acceptExitCodes = [0], raw = false, stdin = null } = {}) {
+export async function runGit(cwd, args, {
+  env = {}, timeoutMs = DEFAULT_TIMEOUT_MS, maxBuffer = DEFAULT_MAX_BUFFER,
+  acceptExitCodes = [0], raw = false, stdin = null, signal,
+} = {}) {
   const gitArgs = [...SAFE_GIT_PREFIX, ...await remoteAuthArguments(args), ...args];
   const options = {
     cwd,
+    signal,
     timeout: timeoutMs,
     maxBuffer,
     windowsHide: true,
@@ -82,12 +70,21 @@ export async function runGit(cwd, args, { env = {}, timeoutMs = DEFAULT_TIMEOUT_
     encoding: 'utf8',
     env: safeGitEnvironment(env),
   };
+  let childClosed;
   try {
-    const result = stdin === null
-      ? await execFileAsync('git', gitArgs, options)
-      : await execFileWithInput('git', gitArgs, options, stdin);
+    if (signal?.aborted) throw Object.assign(new Error('Git operation cancelled.'), { code: 'ABORT_ERR' });
+    const execution = execFileAsync('git', gitArgs, options);
+    const child = execution.child;
+    if (signal && child) childClosed = new Promise((resolve) => child.once('close', resolve));
+    if (stdin !== null && child?.stdin) {
+      // Keep Git's exit code on early failure instead of replacing it with EPIPE.
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdin);
+    }
+    const result = await execution;
     return { exitCode: 0, stdout: raw ? result.stdout : result.stdout.trim() };
   } catch (error) {
+    checkGitCommandTimeout(error, timeoutMs);
     const exitCode = typeof error?.code === 'number' ? error.code : error?.status;
     if (acceptExitCodes.includes(exitCode)) {
       return {
@@ -102,6 +99,9 @@ export async function runGit(cwd, args, { env = {}, timeoutMs = DEFAULT_TIMEOUT_
       throw bufErr;
     }
     throw error;
+  } finally {
+    // Abort can reject before Git releases its file handles on Windows.
+    if (childClosed) await childClosed;
   }
 }
 
