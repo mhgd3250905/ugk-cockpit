@@ -110,6 +110,17 @@ export function safeGitEnvironment() {
   return environment;
 }
 
+// execFile signals a deadline kill with a null exit code. Cancellation
+// (ABORT_ERR), output overflow and ordinary Git exits have their own codes.
+// Do not propagate the raw error: its message contains the entire argv.
+export function checkGitCommandTimeout(error, timeoutMs) {
+  if (timeoutMs > 0 && error?.killed === true && error.code === null && error.signal === 'SIGTERM') {
+    throw Object.assign(new Error('Git command exceeded its time limit.'), {
+      code: 'GIT_COMMAND_TIMEOUT', killed: true, signal: error.signal,
+    });
+  }
+}
+
 export async function git(cwd, args, {
   timeoutMs = 5_000,
   // 与 delivery-ops 的 runGit 上限对齐：大仓库的 ls-files/status 输出很容易
@@ -122,13 +133,18 @@ export async function git(cwd, args, {
   // 需要逐字节输出（分隔符记录、路径列表）的调用显式要求 raw。
   raw = false,
   signal,
+  beforeWrite,
 } = {}) {
   const configArgs = Array.isArray(config)
     ? config
     : Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${value}`]);
   let childClosed;
   try {
-    const execution = execFileAsync('git', [...SAFE_GIT_PREFIX, ...await remoteAuthArguments(args), ...configArgs, ...args], {
+    const auth = await remoteAuthArguments(args);
+    if (signal?.aborted) throw Object.assign(new Error('Git operation cancelled.'), { code: 'ABORT_ERR' });
+    // No asynchronous work may separate the final ownership check and spawn.
+    beforeWrite?.();
+    const execution = execFileAsync('git', [...SAFE_GIT_PREFIX, ...auth, ...configArgs, ...args], {
       cwd,
       signal,
       timeout: timeoutMs,
@@ -147,6 +163,7 @@ export async function git(cwd, args, {
     const result = await execution;
     return { exitCode: 0, stdout: raw ? result.stdout : result.stdout.trim() };
   } catch (error) {
+    checkGitCommandTimeout(error, timeoutMs);
     if (acceptExitCodes.includes(error?.code)) {
       return { exitCode: error.code, stdout: raw ? (error.stdout ?? '') : (error.stdout ?? '').trim() };
     }
@@ -247,6 +264,15 @@ function alternateResolutionFailure() {
 }
 
 async function resolveAlternate(candidate, deadlineAt) {
+  // A timer can stop awaiting realpath but cannot cancel a Windows share
+  // lookup. Refuse UNC before occupying a worker. Keep local drive paths,
+  // including the extended-length \\?\C:\ form, on the ordinary path.
+  if (process.platform === 'win32') {
+    const nativePath = path.normalize(candidate);
+    if (nativePath.startsWith('\\\\') && !/^\\\\\?\\[a-z]:\\/i.test(nativePath)) {
+      throw alternateResolutionFailure();
+    }
+  }
   const remaining = deadlineAt - Date.now();
   if (remaining <= 0) throw alternateResolutionFailure();
   let timer;
@@ -299,7 +325,7 @@ async function resolveObjectDirectories(primaryObjectDirectory, { timeoutMs = 5_
 async function observe(cwd, options) {
   const [head, branch, indexState, worktreeState, dirtyState] = await Promise.all([
     gitText(cwd, ['rev-parse', '--verify', 'HEAD'], options),
-    gitText(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], options).catch(() => ''),
+    gitText(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { ...options, acceptExitCodes: [0, 1] }),
     gitText(cwd, ['ls-files', '--stage', '-z'], options),
     gitText(cwd, ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=normal'], options),
     gitText(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=normal'], options),

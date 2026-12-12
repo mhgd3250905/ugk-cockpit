@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openCockpitDatabase, withImmediateTransaction } from '../core/database.mjs';
+import { databaseLocationIdentity } from '../core/identity-migration.mjs';
 import {
   bindConversation,
   readConversationBinding,
@@ -147,10 +148,10 @@ const SAFE_BINDING_STATUS_VALUES = new Set([
   'ambiguous',
 ]);
 
-class AtomicHandoffAbort extends Error {
+class AtomicSessionAbort extends Error {
   constructor(result) {
     super(result?.code ?? 'REQUEST_FAILED');
-    this.name = 'AtomicHandoffAbort';
+    this.name = 'AtomicSessionAbort';
     this.result = result;
   }
 }
@@ -359,6 +360,12 @@ export const PUBLIC_ERRORS = {
     impact: 'Cockpit 没有依据这份不完整的结果修改代码或记录。',
     requiredAction: '请检查这个工作副本是否产生了异常巨大的 Git 输出（例如未被忽略的巨型日志目录）；处理前不要结束会话或送审，刷新后重新核验。',
   },
+  GIT_COMMAND_TIMEOUT: {
+    status: 503,
+    message: '本地 Git 命令超时，未能确认操作结果。',
+    impact: '后续操作已停止。此前完成的本地保存或远端推送不会自动撤销。',
+    requiredAction: '请检查磁盘和远端连接，刷新代码状态并核对已有提交和推送记录，再按操作回执重试。',
+  },
   GIT_ERROR: {
     status: 503,
     message: '本地 Git 命令返回了无法处理的结果。',
@@ -463,9 +470,9 @@ export const PUBLIC_ERRORS = {
   },
   GIT_ALTERNATE_UNRESOLVED: {
     status: 409,
-    message: '这份代码的 Git 指向了一个定位不到的对象目录。',
-    impact: 'Cockpit 已停止读取，没有修改代码或已有记录。',
-    requiredAction: '请恢复该磁盘或网络位置，或清理 .git/objects/info/alternates 里不再存在的条目，然后重试。',
+    message: '这份代码引用了无法安全核验的 Git 对象目录。',
+    impact: '对象核验已停止，之前已保存的工作仍会保留。',
+    requiredAction: '请检查 .git/objects/info/alternates 并恢复本地对象目录。Windows 不支持在这里引用网络共享路径，请改用完整的本地仓库。',
   },
   FOLDER_GRANT_EXPIRED: {
     status: 409,
@@ -526,6 +533,18 @@ export const PUBLIC_ERRORS = {
     message: '这份代码的位置与已有记录不一致。',
     impact: 'Cockpit 没有自动改变绑定，也没有修改代码。',
     requiredAction: '请从原项目卡片进入“重新选择位置”并确认。',
+  },
+  PROJECT_LOCATION_PENDING_INVITATIONS: {
+    status: 409,
+    message: '原代码位置还有未接手的邀请。',
+    impact: '代码位置和邀请都保持原样。撤销后，旧指令将失效，代码与历史记录会保留。',
+    requiredAction: '若要撤销这些邀请并确认新位置，请再次选择原文件夹。确认成功后再生成新邀请。',
+  },
+  PROJECT_LOCATION_CONFIRMATION_STALE: {
+    status: 409,
+    message: '项目位置或待接手的邀请已变化，原确认已失效。',
+    impact: '本次没有撤销邀请、修改代码或更改代码位置。',
+    requiredAction: '请刷新项目后重新确认位置。',
   },
   PROJECT_LOCATION_CONFIRMATION_BUSY: {
     status: 409,
@@ -803,6 +822,12 @@ export const PUBLIC_ERRORS = {
     impact: '这些文件保持原样；Cockpit 没有切换分支或删除目录。',
     requiredAction: '请先处理这些改动，再重新开始或删除空间。',
   },
+  WORKSPACE_INDEX_FLAGS_UNSAFE: {
+    status: 409,
+    message: 'Git 跳过了部分已跟踪文件的检查，无法确认这些文件是否有本地改动。',
+    impact: '工作副本仍保留在本机，本次没有删除文件或修改 Git 设置。',
+    requiredAction: '请先备份本地文件，核对稀疏检出或跳过检查的设置。恢复完整检查并处理改动后，再重新发起删除。',
+  },
   // `git worktree remove` deletes ignored content with the directory and Git
   // cannot restore it, while neither git's own check nor the dirty probe lists
   // it. The refusal is journaled, so the escape has to name a new command id.
@@ -834,7 +859,7 @@ export const PUBLIC_ERRORS = {
     status: 409,
     message: '暂时无法为这个空间开始新的代码工作线。',
     impact: 'Cockpit 没有确认新的工作线已经准备好。',
-    requiredAction: '请刷新当前空间的代码状态后再试。',
+    requiredAction: '请检查新工作线与本地忽略文件是否重名。如有冲突，请先备份并移开同名文件，再重新发起操作。',
   },
   WORKSPACE_REMOVE_FAILED: {
     status: 409,
@@ -1017,14 +1042,38 @@ export const PUBLIC_ERRORS = {
   PUSH_REMOTE_MISSING: {
     status: 409,
     message: '这个项目还没有可用的远端代码位置。',
-    impact: '没有创建新提交，也没有上传代码。',
-    requiredAction: '请先为仓库配置 origin，再使用新的送审请求。',
+    impact: '本次推送已停止，已保存的本地工作会保留。',
+    requiredAction: '请核对并恢复项目的远端配置，再检查操作记录。',
   },
   PUSH_REMOTE_AMBIGUOUS: {
     status: 409,
-    message: '项目有多个远端位置，但没有名为 origin 的默认目标。',
-    impact: '没有创建新提交，也没有上传代码。',
-    requiredAction: '请明确配置 origin 后，使用新的送审请求。',
+    message: '无法确定唯一的推送地址。',
+    impact: '本次推送已停止，已保存的本地工作会保留。',
+    requiredAction: '请核对默认远端和推送地址，确保只选中一个目的地。',
+  },
+  CREDENTIALS_IN_REMOTE_URL: {
+    status: 409,
+    message: '远端地址内含登录凭据。',
+    impact: '本次推送已停止，已保存的本地工作会保留。',
+    requiredAction: '请从地址中移除凭据，改用本机的凭据管理工具，再核对推送地址。',
+  },
+  UNSAFE_REMOTE_NAME: {
+    status: 409,
+    message: '远端名称不能安全地用于自动推送。',
+    impact: '本次推送已停止，已保存的本地工作会保留。',
+    requiredAction: '请使用常规的远端名称并核对推送地址，再检查操作记录。',
+  },
+  PUSH_TARGET_CHANGED: {
+    status: 409,
+    message: '推送地址与本次操作开始时不同。',
+    impact: '没有向新地址推送，已保存的本地工作会保留。',
+    requiredAction: '请核对原地址和远端记录，确认地址正确并恢复后，用原请求重试。',
+  },
+  PUSH_TARGET_UNVERIFIED: {
+    status: 409,
+    message: '无法确认原操作的推送地址。',
+    impact: '已停止自动推送，本地工作和已有操作记录会保留。',
+    requiredAction: '请人工核对本地提交和远端记录，确认没有重复送达风险后再发起新请求。',
   },
   COMMIT_IDENTITY_MISSING: {
     status: 409,
@@ -1047,7 +1096,7 @@ export const PUBLIC_ERRORS = {
   UNSAFE_REMOTE_URL: {
     status: 409,
     message: '这个仓库的 Git 配置包含不能安全用于自动读写的远端地址。',
-    impact: '没有读取、暂存、提交、推送或修改任何文件。',
+    impact: '已停止后续自动操作，已保存的本地工作会保留。',
     requiredAction: '请核对仓库的远端配置：网络共享地址（\\\\主机\\共享）与其它主机的 file: 地址不受支持，请改用本机目录或 https/ssh 地址；如设置过 url.*.insteadOf / remote.*.uploadpack / receivepack 也请先移除。',
   },
   SUBMODULE_UNSUPPORTED: {
@@ -1202,6 +1251,24 @@ export const PUBLIC_ERRORS = {
     impact: '平台没有合并、改写或推送主项目代码。',
     requiredAction: '请让开发会话重新送审当前成果并使用它给出的提交号；不要手工填入或截短提交号。',
   },
+  INTEGRATION_PROBE_FAILED: {
+    status: 503,
+    message: '暂时无法核对主项目和送审版本的关系。',
+    impact: '本次未能确认是否可以合并。已完成的本地操作会保留。',
+    requiredAction: '请检查本地仓库和提交记录，确认两个版本都可读取后用同一请求重试。',
+  },
+  ABORT_ERR: {
+    status: 409,
+    message: '这次操作已取消。',
+    impact: '已停止继续处理。取消前完成的写入不会自动撤销。',
+    requiredAction: '请先核对本地和远端状态，如需继续请用原请求重试。',
+  },
+  MAIN_FAST_FORWARD_FAILED: {
+    status: 409,
+    message: 'Git 未能确认主项目已前进到审核通过的版本。',
+    impact: '平台没有推送或登记合并成功。本地文件和当前版本需要核对。',
+    requiredAction: '请检查本地状态和文件占用。如有同名的忽略文件，请先备份并移开，再用原请求重试。',
+  },
   MERGE_UNVERIFIED: {
     status: 409,
     message: '本地主项目已完成合并动作，但合并后的复核没有通过。',
@@ -1268,11 +1335,17 @@ export const PUBLIC_ERRORS = {
     impact: '没有执行合并或推送。',
     requiredAction: '请先完成审核并记录 approved 结果。',
   },
+  INTEGRATION_IN_PROGRESS: {
+    status: 409,
+    message: '这项审核通过的工作正在合入主项目。',
+    impact: '本次改判未生效，正在进行的合并可能会更新本地和远端代码。',
+    requiredAction: '请等待本次合并结束，刷新审核结果后再决定是否重试。',
+  },
   INTEGRATION_REVISION_CONFLICT: {
     status: 409,
     message: '审核事项刚刚发生了变化。',
-    impact: '旧请求没有覆盖最新审核状态，也没有执行合并。',
-    requiredAction: '请使用工具返回的最新 revision 重新确认。',
+    impact: '旧请求没有覆盖最新审核状态。此前完成的本地合并或推送不会自动撤销。',
+    requiredAction: '请核对最新审核结果、本地提交和远端记录，再决定是否需要重新审核。',
   },
   CLAIM_EXPIRED: {
     status: 409,
@@ -1389,8 +1462,9 @@ function relayContinueCode(apiToken, sessionId, clientRequestId) {
     .digest('base64url');
 }
 
-function workspaceHintLines(canonicalPath) {
+function workspaceHintLines(canonicalPath, { allowDeclaration = true } = {}) {
   if (typeof canonicalPath !== 'string' || !canonicalPath.trim()) return [];
+  if (!allowDeclaration) return [`项目目录：${canonicalPath}`];
   return [
     `项目目录：${canonicalPath}`,
     '如果你的宿主不提供工作目录（工具报“没有可识别的工作目录”），请在调用时把上面的项目目录作为 declaredWorkspace 参数传入，并核对你当前工作区确实是该目录。',
@@ -1398,7 +1472,7 @@ function workspaceHintLines(canonicalPath) {
 }
 
 function assignmentDispatchMessage({ mode, dispatchCode, agent, task, canonicalPath }) {
-  const hints = workspaceHintLines(canonicalPath);
+  const hints = workspaceHintLines(canonicalPath, { allowDeclaration: mode === 'init' });
   if (mode === 'init') {
     const target = typeof task === 'string' && task.trim() ? task.trim() : null;
     return [
@@ -1409,7 +1483,7 @@ function assignmentDispatchMessage({ mode, dispatchCode, agent, task, canonicalP
       '成功后直接进入 working；不要清理、覆盖或重置已有改动。',
       '后续可用 `$cockpit-progress` 自动记录有效检查点；只有用户明确要求换 AI 会话时才调用 `$cockpit-relay`。',
       '只有用户明确要求结束当前阶段时，才用 `$cockpit-handoff` 生成标准交接手册；普通功能完成不会触发阶段结束交接。',
-      '如果 Agent 不支持这个 Skill，可改用 UGK Cockpit MCP 完成同一 init；不要传路径或本地 token。',
+      '如果 Agent 不支持这个 Skill，可改用 UGK Cockpit MCP 完成同一 init。不要传 path 参数或本地 token。',
       '如果工具报告项目不匹配或已有写入会话，请停止并告诉用户，不要强行接管。',
     ].join('\n');
   }
@@ -2812,6 +2886,30 @@ function authorizeObservation(observation, roots) {
   }
 }
 
+// Compare file identity within this boot (including the device). Never stat
+// the live path on a dashboard request: it may now point at a different file
+// from the one SQLite opened. No fingerprint is persisted across boots.
+function openServiceDatabase(dbPath) {
+  if (dbPath === ':memory:') return { db: openCockpitDatabase(dbPath), identity: null };
+  let previous;
+  try {
+    previous = databaseLocationIdentity(dbPath);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const db = openCockpitDatabase(dbPath);
+  try {
+    const identity = databaseLocationIdentity(dbPath);
+    if (previous && previous !== identity) {
+      throw new Error('Database file changed during startup. Check the data directory before retrying.');
+    }
+    return { db, identity };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 export async function createCockpitHttpServer({
   dbPath,
   token,
@@ -2834,7 +2932,7 @@ export async function createCockpitHttpServer({
   onShutdown,
 }) {
   if (!token || token.length < 32) throw new Error('A local API token of at least 32 characters is required.');
-  const db = openCockpitDatabase(dbPath);
+  const { db, identity: databaseIdentity } = openServiceDatabase(dbPath);
   const pullRequestMonitor = pullRequestMonitorFactory({ db });
   const startedAt = new Date().toISOString();
   const startedClock = performance.now();
@@ -3462,19 +3560,133 @@ export async function createCockpitHttpServer({
     }
   }
 
-  function rememberConversation(key, result, conversationBinding = null) {
-    if (!key || !result?.ok) return result;
-    const current = readExactSessionState(db, result.sessionId);
-    if (!current || current.sessionId !== result.sessionId || current.generation) {
-      throw Object.assign(new Error('An old initialization cannot replace a relay binding.'), { code: 'CONVERSATION_BINDING_CONFLICT' });
+  // Probes finish before entering this synchronous transaction. A structured
+  // rejection is just as terminal for this attempt as a thrown error: never
+  // consume an invitation, leave a lease, or cache a failed run.start in
+  // isolation. On success both the binding and the receipt survive a lost reply.
+  function respondToAdmission(response, operation, { report, sessionId } = {}) {
+    let admitted;
+    try {
+      admitted = withImmediateTransaction(db, () => {
+        const result = operation();
+        if (!result.ok) throw new AtomicSessionAbort(result);
+        return result;
+      });
+    } catch (error) {
+      if (!(error instanceof AtomicSessionAbort)) throw error;
+      // Only /begin already knows a session. A rolled-back dispatch did
+      // not establish one, and an earlier acceptance may belong elsewhere.
+      const { code, activeRunId, revision } = error.result;
+      sendError(response, code, { extra: {
+        ...(activeRunId ? { active_run_id: activeRunId } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(sessionId && revision !== undefined ? { revision } : {}),
+      } });
+      return;
     }
-    withImmediateTransaction(db, () => bindConversation(
-      db,
-      key,
-      publicBridgeBinding(current),
-      { owner: conversationBinding },
-    ));
-    return result;
+    if (admitted.leaseGeneration) faultInjector?.('start.after_transaction_commit_before_response');
+    sendJson(response, 200, report ? report(admitted) : admitted);
+  }
+
+  function startSessionRun(session, observation, goal, commandId) {
+    return startWriteRun(db, {
+      commandId,
+      runId: session.sessionId,
+      worktreeId: session.worktreeId,
+      canonicalPath: observation.canonicalPath,
+      repositoryIdentity: observation.repositoryIdentity,
+      worktreeIdentity: observation.worktreeIdentity,
+      agentClaim: session.agentId,
+      goal,
+      baseline: toSnapshot(observation),
+    }, { faultInjector, inTransaction: true });
+  }
+
+  function acceptWork(dispatch, observation, key, conversationBinding, adoption = null) {
+    const accepted = acceptAssignment(db, dispatch, { inTransaction: true });
+    if (!accepted.ok) return accepted;
+    const { clientRequestId } = dispatch;
+    const { sessionId, assignmentId, worktreeId, agentId, grantId } = accepted;
+    const task = adoption ? adoption.currentTask.trim() : accepted.taskId;
+    const reply = {
+      ok: true, assignmentId, sessionId, worktreeId, agent: agentId, task,
+      latestHandoff: readLatestHandoff(db, accepted.projectId),
+    };
+    if (accepted.scope?.mode === 'standby') {
+      return rememberConversation(key, {
+        ...reply,
+        status: 'waiting_for_instruction',
+        revision: accepted.revision,
+        acceptedAt: accepted.acceptedAt,
+        message: reply.latestHandoff
+          ? '已读取最后一次交接；当前没有写入权限，请向用户复述现状并等待安排。'
+          : '这个项目还没有交接手册；当前没有写入权限，请告知用户并等待安排。',
+      }, conversationBinding);
+    }
+    const started = startSessionRun(
+      accepted, observation, task, id(adoption ? 'mcp_init_run' : 'mcp_start', `${grantId}:${clientRequestId}`),
+    );
+    if (!started.ok) return started;
+    const active = { ...reply, status: 'active', leaseGeneration: started.leaseGeneration };
+    if (!adoption) {
+      return rememberConversation(key, {
+        ...active,
+        acceptedAt: accepted.acceptedAt,
+      }, conversationBinding);
+    }
+    const begun = beginAssignmentWork(db, {
+      sessionId,
+      clientRequestId: `${clientRequestId}:begin`,
+      expectedRevision: 1,
+      task: adoption.currentTask,
+      commandId: id('mcp_init_assignment', `${sessionId}:${clientRequestId}`),
+    }, { inTransaction: true });
+    if (!begun.ok) return begun;
+    const initialized = recordProgress(db, {
+      sessionId,
+      clientRequestId: `${clientRequestId}:state`,
+      expectedRevision: 1,
+      status: 'adopted',
+      note: adoption.currentState,
+    }, { inTransaction: true });
+    if (!initialized.ok) return initialized;
+    return rememberConversation(key, {
+      ...active,
+      revision: initialized.revision,
+      baselineAt: started.startedAt,
+      preexistingChangesPreserved: Boolean(observation.after?.hasChanges),
+      message: '当前项目已接入 Cockpit；已有改动已作为接入基线保留。',
+    }, conversationBinding);
+  }
+
+  // Called only from acceptWork inside the admission transaction.
+  function rememberConversation(key, result, conversationBinding = null) {
+    const current = readExactSessionState(db, result.sessionId);
+    if (!current?.ok || current.worktreeId !== result.worktreeId || current.generation || current.relay) {
+      return { ok: false, code: 'CONVERSATION_BINDING_CONFLICT' };
+    }
+    const standby = result.status === 'waiting_for_instruction';
+    const waiting = standby && current.status === 'accepted' && !current.lifecycle;
+    if (!waiting && current.status !== 'active') return { ok: false, code: 'SESSION_NOT_ACTIVE' };
+
+    // Receipts identify the logical request, not a new choice of conversation.
+    // Rebinding a replay would advance bound_at and displace a more recent
+    // session in the same folder, even though the lease had never moved.
+    const authorization = readConversationAuthorization(db, key, current, ['active', 'accepted']);
+    if (authorization.reason === 'binding_missing' && !authorization.owner) {
+      bindConversation(db, key, publicBridgeBinding(current), { owner: conversationBinding });
+    } else if (!authorization.authorized && !(authorization.reason === 'metadata_missing' && !authorization.owner)) {
+      return { ok: false, code: 'CONVERSATION_BINDING_CONFLICT' };
+    }
+    if (standby && !waiting) {
+      // The same invitation was already promoted by /begin.
+      return {
+        ...result, status: 'active', revision: current.revision, task: current.task,
+        leaseGeneration: readSessionContext(db, current.sessionId).run.leaseGeneration,
+        message: '这次工作会话已开始，已核对当前进展。',
+      };
+    }
+    return { ...result, revision: current.revision };
   }
 
   const server = createServer((request, response) => {
@@ -3795,7 +4007,7 @@ export async function createCockpitHttpServer({
           continueMessage: [
             `请在目标项目的聊天中使用工作台授权接手，调用 ugk_work_takeover，参数为 sessionId: "${sessionId}"、transferCode: "${result.transferCode}"，并生成新的 clientRequestId。`,
             ...workspaceHintLines(context.canonicalPath ?? null),
-            '不要重新 init，不清理或覆盖代码。成功后先查询 ugk_work_context({})，报告平台返回的会话 ID、revision 和 canContinue，等待用户安排。',
+            '不要重新 init，不清理或覆盖代码。成功后先查询 ugk_work_context({})。若接手时使用了 declaredWorkspace，查询时也传入同一声明。报告平台返回的会话 ID、revision 和 canContinue，等待用户安排。',
           ].join('\n'),
         } : result);
         return;
@@ -3919,7 +4131,9 @@ export async function createCockpitHttpServer({
         const body = await readJson(request);
         requireString(body, 'commandId');
         requireString(body, 'grantId');
-        if (Object.keys(body).some((key) => !['commandId', 'grantId'].includes(key))) {
+        if (Object.keys(body).some((key) => !['commandId', 'grantId', 'cancelPendingDigest'].includes(key))
+          || (body.cancelPendingDigest !== undefined && (typeof body.cancelPendingDigest !== 'string'
+            || !/^[a-f0-9]{64}$/.test(body.cancelPendingDigest)))) {
           sendError(response, 'INVALID_REQUEST');
           return;
         }
@@ -3931,21 +4145,27 @@ export async function createCockpitHttpServer({
         // A terminal command replays from the journal before the grant is
         // touched: the 5-minute selection TTL must not rob a retry of the
         // receipt for work the platform already committed.
+        const respond = (result) => {
+          if (result.ok) sendJson(response, 200, result);
+          else sendError(response, result.code, {
+            commandId: body.commandId,
+            extra: {
+              project_id: result.projectId ?? null,
+              ...(result.pendingDigest ? { pendingDigest: result.pendingDigest, pendingCount: result.pendingCount } : {}),
+            },
+          });
+        };
         const replay = readCommand(db, body.commandId);
         if (replay?.kind === 'project.confirm-location' && ['committed', 'failed'].includes(replay.state)) {
           const frozen = JSON.parse(replay.request_json);
-          if (frozen.grantId !== body.grantId || frozen.projectId !== projectId) {
+          if (frozen.grantId !== body.grantId || frozen.projectId !== projectId
+            || frozen.cancelPendingDigest !== body.cancelPendingDigest) {
             const error = new Error('Command payload changed during replay.');
             error.code = 'COMMAND_CONFLICT';
             throw error;
           }
           activeFolderGrants.complete(body.grantId, body.commandId);
-          const result = parseCommandResponse(replay);
-          if (result.ok) sendJson(response, 200, result);
-          else sendError(response, result.code, {
-            commandId: body.commandId,
-            extra: { project_id: result.projectId ?? null },
-          });
+          respond(parseCommandResponse(replay));
           return;
         }
         const grant = activeFolderGrants.claim(body.grantId, body.commandId, authentication.principalHash);
@@ -3971,13 +4191,10 @@ export async function createCockpitHttpServer({
           projectId,
           observation,
           grantId: body.grantId,
+          cancelPendingDigest: body.cancelPendingDigest,
         });
         activeFolderGrants.complete(body.grantId, body.commandId);
-        if (result.ok) sendJson(response, 200, result);
-        else sendError(response, result.code, {
-          commandId: body.commandId,
-          extra: { project_id: result.projectId ?? null },
-        });
+        respond(result);
         return;
       }
 
@@ -4797,6 +5014,10 @@ export async function createCockpitHttpServer({
       }
 
       if (request.method === 'GET' && url.pathname === '/api/v1/dashboard') {
+        if (authentication.kind === 'browser' && databaseIdentity
+          && request.headers['x-ugk-verify-database'] === '1') {
+          response.setHeader('x-ugk-database-identity', databaseIdentity);
+        }
         const projects = readDashboard(db).map((project) => ({
           ...project,
           pullRequests: projectPullRequestSnapshot(project.id, {
@@ -4859,61 +5080,9 @@ export async function createCockpitHttpServer({
           return;
         }
         const { observation } = await observeRegisteredProject(context.projectId, context);
-        const accepted = acceptAssignment(db, body);
-        if (!accepted.ok) {
-          sendError(response, accepted.code);
-          return;
-        }
-        const latestHandoff = readLatestHandoff(db, accepted.projectId);
-        if (accepted.scope?.mode === 'standby') {
-          sendJson(response, 200, reportCurrentBinding(rememberConversation(key, {
-            ok: true,
-            assignmentId: accepted.assignmentId,
-            sessionId: accepted.sessionId,
-            worktreeId: accepted.worktreeId,
-            agent: accepted.agentId,
-            task: accepted.taskId,
-            status: 'waiting_for_instruction',
-            revision: accepted.revision,
-            acceptedAt: accepted.acceptedAt,
-            latestHandoff,
-            message: latestHandoff
-              ? '已读取最后一次交接；当前没有写入权限，请向用户复述现状并等待安排。'
-              : '这个项目还没有交接手册；当前没有写入权限，请告知用户并等待安排。',
-          }, conversationBinding)));
-          return;
-        }
-        const started = startWriteRun(db, {
-          commandId: id('mcp_start', `${accepted.grantId}:${body.clientRequestId}`),
-          runId: accepted.sessionId,
-          worktreeId: accepted.worktreeId,
-          canonicalPath: observation.canonicalPath,
-          repositoryIdentity: observation.repositoryIdentity,
-          worktreeIdentity: observation.worktreeIdentity,
-          agentClaim: accepted.agentId,
-          goal: accepted.taskId,
-          baseline: toSnapshot(observation),
-        }, { faultInjector });
-        if (!started.ok) {
-          sendError(response, started.code, {
-            extra: { session_id: accepted.sessionId, active_run_id: started.activeRunId ?? null },
-          });
-          return;
-        }
-        const current = readSessionContext(db, accepted.sessionId);
-        sendJson(response, 200, reportCurrentBinding(rememberConversation(key, {
-          ok: true,
-          assignmentId: accepted.assignmentId,
-          sessionId: accepted.sessionId,
-          worktreeId: accepted.worktreeId,
-          agent: accepted.agentId,
-          task: accepted.taskId,
-          status: 'active',
-          revision: current.revision,
-          leaseGeneration: started.leaseGeneration,
-          acceptedAt: accepted.acceptedAt,
-          latestHandoff,
-        }, conversationBinding)));
+        respondToAdmission(response, () => acceptWork(body, observation, key, conversationBinding), {
+          report: reportCurrentBinding,
+        });
         return;
       }
 
@@ -4931,58 +5100,27 @@ export async function createCockpitHttpServer({
           return;
         }
         const { observation } = await observeRegisteredProject(context.projectId, context);
-        // The observation yields to the event loop, and this is the last moment
-        // before the first durable write: a conversation displaced while Git was
-        // being probed must not take the write lease. progress, finish and
-        // handoff already re-assert here; startWriteRun itself never consults
-        // the conversation binding.
-        assertConversationWrite(key, body.sessionId, ['active', 'accepted']);
-        // Resolve the assignment CAS before taking the lease: startWriteRun is
-        // the first durable step, so a rejection discovered afterwards would
-        // leave this session holding a write lease over an assignment that was
-        // never promoted to active.
-        const preconditions = assignmentBeginPreconditions(db, {
-          sessionId: body.sessionId,
-          expectedRevision: body.expectedRevision,
-        });
-        if (!preconditions.ok) {
-          sendError(response, preconditions.code, {
-            extra: { session_id: body.sessionId, revision: preconditions.revision ?? null },
-          });
-          return;
-        }
-        const started = startWriteRun(db, {
-          commandId: id('mcp_begin_run', `${body.sessionId}:${body.clientRequestId}`),
-          runId: body.sessionId,
-          worktreeId: context.worktreeId,
-          canonicalPath: observation.canonicalPath,
-          repositoryIdentity: observation.repositoryIdentity,
-          worktreeIdentity: observation.worktreeIdentity,
-          agentClaim: context.agentId,
-          goal: body.task.trim(),
-          baseline: toSnapshot(observation),
-        }, { faultInjector });
-        if (!started.ok) {
-          sendError(response, started.code, {
-            extra: { session_id: body.sessionId, active_run_id: started.activeRunId ?? null },
-          });
-          return;
-        }
-        const begun = beginAssignmentWork(db, {
-          ...body,
-          commandId: id('mcp_begin_assignment', `${body.sessionId}:${body.clientRequestId}`),
-        });
-        if (!begun.ok) {
-          sendError(response, begun.code, {
-            extra: { session_id: body.sessionId, revision: begun.revision ?? null },
-          });
-          return;
-        }
-        sendJson(response, 200, {
-          ...begun,
-          leaseGeneration: started.leaseGeneration,
-          message: '已开始工作；现在可以修改代码并报告进展。',
-        });
+        respondToAdmission(response, () => {
+          // Ownership may change during the probe. Recheck under the same
+          // write lock that protects the lease and assignment promotion.
+          assertConversationWrite(key, body.sessionId, ['active', 'accepted']);
+          const preconditions = assignmentBeginPreconditions(db, body);
+          if (!preconditions.ok) return preconditions;
+          const started = startSessionRun(
+            context, observation, body.task.trim(), id('mcp_begin_run', `${body.sessionId}:${body.clientRequestId}`),
+          );
+          if (!started.ok) return started;
+          const begun = beginAssignmentWork(db, {
+            ...body,
+            commandId: id('mcp_begin_assignment', `${body.sessionId}:${body.clientRequestId}`),
+          }, { inTransaction: true });
+          if (!begun.ok) return begun;
+          return {
+            ...begun,
+            leaseGeneration: started.leaseGeneration,
+            message: '已开始工作；现在可以修改代码并报告进展。',
+          };
+        }, { sessionId: body.sessionId });
         return;
       }
 
@@ -5010,73 +5148,9 @@ export async function createCockpitHttpServer({
           return;
         }
         const { observation } = await observeRegisteredProject(context.projectId, context);
-        const accepted = acceptAssignment(db, dispatchRequest);
-        if (!accepted.ok) {
-          sendError(response, accepted.code);
-          return;
-        }
-        const latestHandoff = readLatestHandoff(db, accepted.projectId);
-        const started = startWriteRun(db, {
-          commandId: id('mcp_init_run', `${accepted.grantId}:${body.clientRequestId}`),
-          runId: accepted.sessionId,
-          worktreeId: accepted.worktreeId,
-          canonicalPath: observation.canonicalPath,
-          repositoryIdentity: observation.repositoryIdentity,
-          worktreeIdentity: observation.worktreeIdentity,
-          agentClaim: accepted.agentId,
-          goal: body.currentTask.trim(),
-          baseline: toSnapshot(observation),
-        }, { faultInjector });
-        if (!started.ok) {
-          sendError(response, started.code, {
-            extra: { session_id: accepted.sessionId, active_run_id: started.activeRunId ?? null },
-          });
-          return;
-        }
-        // No assignmentBeginPreconditions() guard here, unlike work/begin:
-        // acceptAssignment seeds the assignment at the run's revision (1 when
-        // startWriteRun has just created it, which is the only case init
-        // reaches) and the revision below is a constant rather than caller
-        // input, so beginAssignmentWork cannot be the step that rejects an
-        // already-taken lease. work/begin takes expectedRevision from the
-        // agent, which is why it needs the pre-check.
-        const begun = beginAssignmentWork(db, {
-          sessionId: accepted.sessionId,
-          clientRequestId: `${body.clientRequestId}:begin`,
-          expectedRevision: 1,
-          task: body.currentTask,
-          commandId: id('mcp_init_assignment', `${accepted.sessionId}:${body.clientRequestId}`),
-        });
-        if (!begun.ok) {
-          sendError(response, begun.code, { extra: { session_id: accepted.sessionId } });
-          return;
-        }
-        const initialized = recordProgress(db, {
-          sessionId: accepted.sessionId,
-          clientRequestId: `${body.clientRequestId}:state`,
-          expectedRevision: 1,
-          status: 'adopted',
-          note: body.currentState,
-        });
-        if (!initialized.ok) {
-          sendError(response, initialized.code, { extra: { session_id: accepted.sessionId } });
-          return;
-        }
-        sendJson(response, 200, reportCurrentBinding(rememberConversation(key, {
-          ok: true,
-          assignmentId: accepted.assignmentId,
-          sessionId: accepted.sessionId,
-          worktreeId: accepted.worktreeId,
-          agent: accepted.agentId,
-          task: body.currentTask.trim(),
-          status: 'active',
-          revision: initialized.revision,
-          leaseGeneration: started.leaseGeneration,
-          baselineAt: started.startedAt,
-          preexistingChangesPreserved: Boolean(observation.after?.hasChanges),
-          latestHandoff,
-          message: '当前项目已接入 Cockpit；已有改动已作为接入基线保留。',
-        }, conversationBinding)));
+        respondToAdmission(response, () => acceptWork(
+          dispatchRequest, observation, key, conversationBinding, body,
+        ), { report: reportCurrentBinding });
         return;
       }
 
@@ -5396,66 +5470,12 @@ export async function createCockpitHttpServer({
         return;
       }
 
-      if (request.method === 'POST' && url.pathname === '/api/v1/mcp/work/finish') {
+      const withHandoff = url.pathname === '/api/v1/mcp/work/handoff';
+      if (request.method === 'POST' && (withHandoff || url.pathname === '/api/v1/mcp/work/finish')) {
         const body = await readMcpBody(request);
-        validateMcpFinishBody(body);
-        assertConversationWrite(key, body.sessionId, ['active', 'completed', 'blocked', 'abandoned']);
-        const context = readSessionContext(db, body.sessionId);
-        if (!context.ok || !context.run) {
-          sendError(response, context.code ?? 'SESSION_NOT_FOUND');
-          return;
-        }
-        const baseline = db.prepare(`
-          SELECT head FROM snapshots WHERE run_id = ? AND phase = 'baseline'
-        `).get(body.sessionId);
-        const { observation } = await observeRegisteredProject(context.projectId, {
-          ...context,
-          baselineHead: baseline?.head ?? null,
-        });
-        const acknowledgements = body.acknowledgements ?? [];
-        assertConversationWrite(key, body.sessionId, ['active', 'completed', 'blocked', 'abandoned']);
-        const result = finishRun(db, {
-          commandId: id('mcp_finish', `${body.sessionId}:${body.clientRequestId}`),
-          runId: body.sessionId,
-          expectedRevision: body.expectedRevision,
-          leaseGeneration: context.run.leaseGeneration,
-          outcome: body.outcome,
-          summary: body.summary,
-          nextStep: body.nextStep,
-          commitRefs: acknowledgements
-            .filter((value) => value.startsWith('commit:'))
-            .map((value) => value.slice('commit:'.length)),
-          acknowledgeUnattributed: acknowledgements.includes('unattributed_changes'),
-          finalSnapshot: toSnapshot(observation),
-        }, { faultInjector });
-        if (!result.ok) {
-          sendError(response, result.code, {
-            extra: { session_id: body.sessionId, receipt_id: result.receiptId ?? null },
-          });
-          return;
-        }
-        const completed = completeAssignment(db, body);
-        if (!completed.ok) {
-          sendError(response, completed.code, { extra: { session_id: body.sessionId } });
-          return;
-        }
-        sendJson(response, 200, {
-          ok: true,
-          assignmentId: completed.assignmentId,
-          sessionId: body.sessionId,
-          status: completed.status,
-          revision: completed.revision,
-          receiptId: result.receiptId,
-          cockpitVerified: true,
-          summary: body.summary,
-          nextStep: body.nextStep,
-        });
-        return;
-      }
-
-      if (request.method === 'POST' && url.pathname === '/api/v1/mcp/work/handoff') {
-        const body = await readMcpBody(request);
-        validateMcpHandoffBody(body);
+        if (withHandoff) validateMcpHandoffBody(body);
+        else validateMcpFinishBody(body);
+        const nextStep = withHandoff ? body.nextSessionFocus : body.nextStep;
         assertConversationWrite(key, body.sessionId, ['active', 'completed', 'blocked', 'abandoned']);
         const context = readSessionContext(db, body.sessionId);
         if (!context.ok || !context.run) {
@@ -5473,49 +5493,53 @@ export async function createCockpitHttpServer({
         let result;
         try {
           result = withImmediateTransaction(db, () => {
-            const handoff = createHandoff(db, body, { inTransaction: true });
-            if (!handoff.ok) throw new AtomicHandoffAbort(handoff);
+            // A refusal from the final assignment CAS must also undo the receipt
+            // and lease release. Keep the original command keys for replay.
+            const handoff = withHandoff ? createHandoff(db, body, { inTransaction: true }) : null;
+            if (withHandoff && !handoff.ok) throw new AtomicSessionAbort(handoff);
 
             const finished = finishRun(db, {
-              commandId: id('mcp_handoff_finish', `${body.sessionId}:${body.clientRequestId}`),
+              commandId: id(withHandoff ? 'mcp_handoff_finish' : 'mcp_finish', `${body.sessionId}:${body.clientRequestId}`),
               runId: body.sessionId,
               expectedRevision: body.expectedRevision,
               leaseGeneration: context.run.leaseGeneration,
               outcome: body.outcome,
               summary: body.summary,
-              nextStep: body.nextSessionFocus,
+              nextStep,
               commitRefs: (body.acknowledgements ?? [])
                 .filter((value) => value.startsWith('commit:'))
                 .map((value) => value.slice('commit:'.length)),
               acknowledgeUnattributed: (body.acknowledgements ?? []).includes('unattributed_changes'),
               finalSnapshot: toSnapshot(observation),
             }, { faultInjector, inTransaction: true });
-            if (!finished.ok) throw new AtomicHandoffAbort(finished);
+            if (!finished.ok) throw new AtomicSessionAbort(finished);
 
-            const completed = completeAssignment(db, {
+            const completed = completeAssignment(db, withHandoff ? {
               ...body,
               commandId: id('mcp_handoff_assignment', `${body.sessionId}:${body.clientRequestId}`),
-              nextStep: body.nextSessionFocus,
-            }, {
-              allowTerminalReconciliation: true,
+              nextStep,
+            } : body, {
+              allowTerminalReconciliation: withHandoff,
               inTransaction: true,
             });
-            if (!completed.ok) throw new AtomicHandoffAbort(completed);
+            if (!completed.ok) throw new AtomicSessionAbort(completed);
 
             return { handoff, finished, completed };
           });
         } catch (error) {
-          if (!(error instanceof AtomicHandoffAbort)) throw error;
+          if (!(error instanceof AtomicSessionAbort)) throw error;
           sendError(response, error.result.code, {
             extra: {
               session_id: body.sessionId,
-              revision: error.result.revision ?? null,
+              ...(withHandoff
+                ? { revision: error.result.revision ?? null }
+                : { receipt_id: error.result.receiptId ?? null }),
             },
           });
           return;
         }
         faultInjector?.('finish.after_transaction_commit_before_response');
-        faultInjector?.('handoff.after_transaction_commit_before_response');
+        if (withHandoff) faultInjector?.('handoff.after_transaction_commit_before_response');
         const { handoff, finished, completed } = result;
         sendJson(response, 200, {
           ok: true,
@@ -5523,12 +5547,14 @@ export async function createCockpitHttpServer({
           sessionId: body.sessionId,
           status: completed.status,
           revision: completed.revision,
-          handoffId: handoff.handoffId,
-          handoffMarkdown: handoff.bodyMarkdown,
+          ...(withHandoff ? {
+            handoffId: handoff.handoffId,
+            handoffMarkdown: handoff.bodyMarkdown,
+            nextSessionFocus: nextStep,
+          } : { nextStep }),
           receiptId: finished.receiptId,
           cockpitVerified: true,
           summary: body.summary,
-          nextSessionFocus: body.nextSessionFocus,
         });
         return;
       }

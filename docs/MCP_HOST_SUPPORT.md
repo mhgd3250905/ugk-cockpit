@@ -24,13 +24,15 @@ Antigravity 的 MCP 登记全局只有一份，桥接进程是 Language Server �
 
 ### 正确接入方式：全局登记 + 声明回退（alpha.51 起，2026-09-23）
 
-Antigravity 只需**全局一份** MCP 登记（与 Codex/ZCode 同等的安装体验）：在全局 `mcp_config.json` 注册 stdio 服务器，command 为 Node.js，args 指向 Cockpit 的 `src/mcp/main.mjs`，无需设置 cwd，也不需要任何逐项目配置。项目归属由一次性接入指令确定：操作台生成的接入/接力/转交消息自带「项目目录」行；宿主桥进程的工作目录解析不到项目时，入口工具（context/init/resume/takeover）接受把该目录作为 `declaredWorkspace` 传入——声明必须落在已登记项目内并与指令所属项目比对，错配拒绝；可解析的工作目录事实优先，声明不得覆盖。Codex/ZCode 不受影响（其工作目录天然正确，无需声明）。
+在全局 `mcp_config.json` 注册一份 stdio 服务器，command 为 Node.js，args 指向 Cockpit 的 `src/mcp/main.mjs`，无需设置 cwd。桥进程的工作目录无法解析到项目时，先核对当前工作区与指令中的「项目目录」一致，再按[工作目录回退规则](CONVERSATION_DURABILITY.md)使用 `declaredWorkspace`。仅 context、init、resume、takeover 支持此参数。可解析的工作目录始终优先，声明不能覆盖。
 
 可选的更严格模式：`npm run setup:antigravity -- <项目绝对路径>` 为项目写入官方工作区插件（`.agents/plugins/ugk-cockpit/`，幂等；保留插件配置内的其他 MCP 服务器；拒绝覆盖外来插件；不可读配置须 `--force`）。插件让该项目内聊天经自己的桥进程以正确工作目录启动，从而完全不走声明路径；alpha.51 之前这是唯一可行方式（2026-09-23 按插件方案实测通过并完成接力交接）。
 
 不要共享 token，也不要让模型填造聊天 ID。**不要在全局登记里为 Cockpit 设置指向某个项目的 cwd**：全局登记是所有聊天共用的，那样会让每个聊天都解析到同一项目。更新 Cockpit 源码后须重启宿主让桥进程重载；无需重新 init。
 
-验收分两步：先在目标聊天调用 `ugk_work_context({})`（全局登记的宿主如报「没有可识别的工作目录」，按消息中的「项目目录」行带上 `declaredWorkspace` 重查），核对返回的项目与绑定状态；有用户明确提供的接力指令时再执行该指令，只有返回的 sessionId、revision 和可继续状态才是恢复成功证据。身份被识别不自动取得已有工作会话的写权限。2026-09-23 本机以插件方式实测：播客项目解析正确，旧聊天完成接力、新聊天接手并正常写入进展；alpha.51 的声明回退路径由 `test/declared-workspace.test.mjs` 端到端验证，alpha.51 已于 2026-09-23 部署（见[本机服务恢复](LOCAL_SERVICE_RECOVERY.md)），但全局登记的现场验收仍未补记，仍是待办。
+仅检查安装时，在目标聊天调用 `ugk_work_context({})` 核对项目与绑定。若宿主确实不能提供项目目录，可按上面的规则带上 `declaredWorkspace` 重查。没有匹配会话时可能返回 `no_session`，不要因此重新 init。用户已提供接力指令时直接按指令恢复，无需先查询 context。只有 `relayAccepted: true`、`status: "active"` 且返回有效的 `sessionId` 和 `revision` 才能报告恢复成功。
+
+2026-09-23 本机以插件方式实测，播客项目解析正确，旧聊天完成接力、新聊天接手并正常写入进展。alpha.51 的声明回退路径由 `test/declared-workspace.test.mjs` 端到端验证，alpha.51 已于 2026-09-23 部署（见[本机服务恢复](LOCAL_SERVICE_RECOVERY.md)），全局登记的现场验收仍未补记。
 
 ### 事件记录
 

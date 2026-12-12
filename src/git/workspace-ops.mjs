@@ -164,7 +164,9 @@ export async function switchGitWorktreeToNewBranch(worktreePath, {
   try {
     const result = await execFileAsync(
       'git',
-      [...SAFE_GIT_PREFIX, 'switch', '-c', branch, baseCommit],
+      // New commits may start tracking an ignored, local-only file. Let Git
+      // reject collisions at checkout while preserving unrelated ignored data.
+      [...SAFE_GIT_PREFIX, 'switch', '--no-overwrite-ignore', '-c', branch, baseCommit],
       {
         cwd: worktreePath,
         timeout: timeoutMs,
@@ -184,6 +186,14 @@ export async function switchGitWorktreeToNewBranch(worktreePath, {
     gitError.exitCode = error.code;
     throw gitError;
   }
+}
+
+// Neither status nor worktree remove reliably sees edits hidden by these
+// index flags. With -v, S marks skip-worktree and lowercase tags mark
+// assume-unchanged (including s when both are set). Never clear user flags.
+export async function hasHiddenTrackedEntries(targetPath) {
+  const { stdout } = await git(targetPath, ['ls-files', '-v', '-z'], { raw: true });
+  return /(?:^|\0)[Sa-z] /.test(stdout);
 }
 
 // The product's dirty gate reads `status --porcelain=v1 -z --untracked-files=normal`,

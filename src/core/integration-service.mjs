@@ -5,6 +5,7 @@ import {
 } from './command-journal.mjs';
 import { singleFlight } from './single-flight.mjs';
 import { readSessionContext } from './assignments.mjs';
+import { insertPushAttempt, preparePushTarget, pushFailure, readPushFingerprint } from './push-target.mjs';
 import { verifyReviewDelivery, importReviewedDelivery } from './delivery-review.mjs';
 import { discardDeliveryCache } from './delivery-cache.mjs';
 import {
@@ -23,11 +24,7 @@ import {
 } from './spaces.mjs';
 import { probeGitWorktree } from '../git/probe.mjs';
 import { assertRepositoryAllowed } from '../git/repository-policy.mjs';
-import {
-  choosePushRemote,
-  isCommitDescendant,
-  listGitRemotes,
-} from '../git/submit-ops.mjs';
+import { isCommitDescendant } from '../git/submit-ops.mjs';
 import {
   fastForwardMain,
   pushIntegratedMain,
@@ -156,6 +153,18 @@ function reviewResponseForSession(response, request) {
   };
 }
 
+// Only merge-base exit 1 proves non-ancestry. A failed probe must neither
+// reject a review nor turn a resumable plan into a permanent refusal.
+async function checkAncestry(cwd, target, source, options) {
+  try {
+    return await (options.isCommitDescendant ?? isCommitDescendant)(cwd, target, source);
+  } catch (error) {
+    const code = ['GIT_COMMAND_TIMEOUT', 'GIT_BUFFER_LIMIT_EXCEEDED', 'ABORT_ERR'].includes(error?.code)
+      ? error.code : 'INTEGRATION_PROBE_FAILED';
+    throw Object.assign(new Error('Git could not verify the commit relationship.'), { code });
+  }
+}
+
 export async function beginIntegrationReview(db, request = {}, options = {}) {
   const { commandId, sessionId, submissionId, expectedRevision, expectedSubmissionRevision } = request;
   if (![commandId, sessionId, submissionId].every(isNonEmptyString)
@@ -188,16 +197,18 @@ export async function beginIntegrationReview(db, request = {}, options = {}) {
   }
   if (!deliveryReview && main.after.hasChanges) return { ok: false, code: 'MAIN_HAS_CHANGES' };
   if (!deliveryReview) {
-  if (main.after.branch !== submission.targetBranch) return { ok: false, code: 'MAIN_BRANCH_CHANGED' };
-  if (main.after.head !== submission.targetHead) {
-    return { ok: false, code: 'TARGET_HEAD_STALE', currentHead: main.after.head };
-  }
-  const descendant = await (options.isCommitDescendant ?? isCommitDescendant)(
-    binding.project.canonical_path,
-    submission.targetHead,
-    submission.sourceCommit,
-  ).catch(() => false);
-  if (!descendant) return { ok: false, code: 'SOURCE_NOT_FAST_FORWARD' };
+    if (main.after.branch !== submission.targetBranch) return { ok: false, code: 'MAIN_BRANCH_CHANGED' };
+    if (main.after.head !== submission.targetHead) {
+      return { ok: false, code: 'TARGET_HEAD_STALE', currentHead: main.after.head };
+    }
+    try {
+      const descendant = await checkAncestry(
+        binding.project.canonical_path, submission.targetHead, submission.sourceCommit, options,
+      );
+      if (!descendant) return { ok: false, code: 'SOURCE_NOT_FAST_FORWARD' };
+    } catch (error) {
+      return { ok: false, code: error.code, retryable: true };
+    }
   }
 
   options.assertSessionWrite?.(sessionId);
@@ -465,10 +476,29 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
   // Ordinary progress may advance its revision, but a transferred write owner may not resume it.
   const binding = readMainBinding(db, sessionId, expectedRevision, { recovering: Boolean(attempt) });
   if (!binding.ok) return attempt ? binding : failCommand(db, commandId, binding, options);
+  const assertApproval = () => {
+    const submission = readSubmission(db, submissionId);
+    const claim = readIntegrationClaim(db, claimId);
+    if (submission?.status !== 'approved' || submission.revision !== expectedSubmissionRevision
+      || claim?.status !== 'active' || claim.reviewVerdict !== 'approved' || claim.revision !== expectedClaimRevision
+      || submission.sourceCommit !== attempt.sourceCommit || submission.targetHead !== attempt.targetHead
+      || submission.targetWorktreeId !== attempt.targetWorktreeId || submission.targetBranch !== attempt.targetBranch) {
+      throw Object.assign(new Error('The approval changed during integration.'), {
+        code: 'INTEGRATION_REVISION_CONFLICT',
+        conflict: {
+          submissionId, claimId, expectedSubmissionRevision, expectedClaimRevision,
+          currentSubmissionRevision: submission?.revision ?? null,
+          currentClaimRevision: claim?.revision ?? null,
+          status: submission?.status ?? null,
+        },
+      });
+    }
+    return { submission, claim };
+  };
   const assertWriteOwner = () => {
     options.assertSessionWrite?.(sessionId);
     const current = readMainBinding(db, sessionId, expectedRevision, { recovering: true });
-    const claim = readIntegrationClaim(db, claimId);
+    const { claim } = assertApproval();
     if (!current.ok || current.context.worktreeId !== binding.context.worktreeId
       || !claim || claim.submissionId !== submissionId || claim.claimant !== `session:${sessionId}`
       || claim.status !== 'active') {
@@ -503,14 +533,14 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
     if (claim.claimant !== `session:${sessionId}` || claim.status !== 'active') {
       return failCommand(db, commandId, { ok: false, code: 'CLAIM_NOT_ACTIVE' }, options);
     }
-    let remoteName;
+    let target;
     try {
-      remoteName = choosePushRemote(await (options.listGitRemotes ?? listGitRemotes)(binding.project.canonical_path));
+      target = await preparePushTarget(binding.project.canonical_path, options);
     } catch (error) {
-      return failCommand(db, commandId, { ok: false, code: error.code, message: error.message }, options);
+      return failCommand(db, commandId, pushFailure(error, 'PUSH_TARGET_UNVERIFIED'), options);
     }
     const createdAt = timestamp(options);
-    db.prepare(`
+    insertPushAttempt(db, commandId, target, () => db.prepare(`
       INSERT INTO integration_attempts (
         command_id, session_id, session_revision, project_id, space_id,
         submission_id, submission_revision, claim_id, claim_revision,
@@ -521,8 +551,8 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
       commandId, sessionId, expectedRevision, submission.projectId, submission.spaceId,
       submissionId, expectedSubmissionRevision, claimId, expectedClaimRevision,
       submission.targetWorktreeId, submission.targetBranch, submission.targetHead,
-      submission.sourceCommit, remoteName, summary, createdAt, createdAt,
-    );
+      submission.sourceCommit, target.remoteName, summary, createdAt, createdAt,
+    ));
     attempt = readIntegrationAttempt(db, commandId);
     await options.faultInjector?.('after_integration_attempt_prepared', attempt);
   }
@@ -558,9 +588,24 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
     }
   };
 
+  const beforeWrite = () => {
+    assertWriteOwner();
+    assertLockHeld();
+  };
+
   try {
     if (attempt.state === 'attention') {
-      return { ok: false, code: attempt.lastErrorCode, humanActionRequired: true };
+      return {
+        ok: false, code: attempt.lastErrorCode, humanActionRequired: true,
+        localIntegrated: Boolean(attempt.integratedCommit), integratedCommit: attempt.integratedCommit, pushed: false,
+      };
+    }
+    const targetFingerprint = readPushFingerprint(db, attempt);
+    if (['prepared', 'local_integrated'].includes(attempt.state) && !targetFingerprint) {
+      return {
+        ok: false, code: 'PUSH_TARGET_UNVERIFIED', humanActionRequired: true,
+        localIntegrated: Boolean(attempt.integratedCommit), integratedCommit: attempt.integratedCommit, pushed: false,
+      };
     }
     if (attempt.state === 'prepared') {
       // 探测会执行 clean 过滤器，因此必须先核对仓库配置。
@@ -571,24 +616,18 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
       // submission and claim must be re-derived on every re-entry so a verdict
       // or version that changed in the meantime can never be merged by the
       // frozen plan; the git checks below never re-approve anything.
-      const latestSubmission = readSubmission(db, submissionId);
-      const latestClaim = readIntegrationClaim(db, claimId);
-      if (latestSubmission.status !== 'approved' || latestSubmission.revision !== expectedSubmissionRevision
-        || latestClaim?.status !== 'active' || latestClaim?.revision !== expectedClaimRevision) {
-        return {
-          ok: false,
-          code: 'INTEGRATION_REVISION_CONFLICT',
-          submissionId,
-          claimId,
-          currentSubmissionRevision: latestSubmission.revision,
-          expectedSubmissionRevision,
-          currentClaimRevision: latestClaim?.revision ?? null,
-          expectedClaimRevision,
-          status: latestSubmission.status,
-        };
+      const { submission: latestSubmission } = assertApproval();
+      // Recovery may observe our fast-forward before its journal update. A
+      // descendant can include unrelated work and is never covered by approval.
+      if (main.after.branch !== attempt.targetBranch) {
+        updateAttempt(db, commandId, { state: 'attention', last_error_code: 'MAIN_BRANCH_CHANGED' }, options);
+        return { ok: false, code: 'MAIN_BRANCH_CHANGED', humanActionRequired: true };
+      }
+      if (main.after.head !== attempt.targetHead && main.after.head !== attempt.sourceCommit) {
+        updateAttempt(db, commandId, { state: 'attention', last_error_code: 'TARGET_HEAD_STALE' }, options);
+        return { ok: false, code: 'TARGET_HEAD_STALE', humanActionRequired: true };
       }
       if (latestSubmission.delivery?.sourceId) {
-        if (main.after.head !== attempt.targetHead && main.after.head !== attempt.sourceCommit) return { ok: false, code: 'TARGET_HEAD_STALE' };
         assertWriteOwner();
         // The import fetches objects into the main repository's object store,
         // so it is a write into that repository and needs the same fence as
@@ -597,44 +636,26 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
         try { await (options.importReviewedDelivery ?? importReviewedDelivery)(latestSubmission, binding.project); }
         catch (error) { return { ok: false, code: error.code ?? 'DELIVERY_CHECK_FAILED' }; }
       }
-      if (main.after.branch !== attempt.targetBranch) {
-        updateAttempt(db, commandId, { state: 'attention', last_error_code: 'MAIN_BRANCH_CHANGED' }, options);
-        return { ok: false, code: 'MAIN_BRANCH_CHANGED', humanActionRequired: true };
-      }
-      const ff = await (options.isCommitDescendant ?? isCommitDescendant)(
-        binding.project.canonical_path, attempt.targetHead, attempt.sourceCommit,
-      ).catch(() => false);
+      const ff = await checkAncestry(binding.project.canonical_path, attempt.targetHead, attempt.sourceCommit, options);
       if (!ff) {
         updateAttempt(db, commandId, { state: 'attention', last_error_code: 'SOURCE_NOT_FAST_FORWARD' }, options);
         return { ok: false, code: 'SOURCE_NOT_FAST_FORWARD', humanActionRequired: true };
       }
-      let integratedCommit;
-      let externalIntegration = false;
       if (main.after.head === attempt.targetHead) {
-        assertWriteOwner();
-        assertLockHeld();
-        await (options.fastForwardMain ?? fastForwardMain)(binding.project.canonical_path, attempt.sourceCommit);
+        beforeWrite();
+        await (options.fastForwardMain ?? fastForwardMain)(binding.project.canonical_path, attempt.sourceCommit, {
+          expectedBranch: attempt.targetBranch, expectedHead: attempt.targetHead, beforeWrite,
+        });
         await options.faultInjector?.('after_fast_forward_before_persist', attempt);
         const after = await probeMain(binding.project, options);
-        if (after.after.head !== attempt.sourceCommit || after.after.hasChanges) {
+        if (after.after.branch !== attempt.targetBranch || after.after.head !== attempt.sourceCommit || after.after.hasChanges) {
           throw Object.assign(new Error('Fast-forward result could not be verified.'), { code: 'MERGE_UNVERIFIED' });
         }
-        integratedCommit = after.after.head;
-      } else {
-        const containsSource = await (options.isCommitDescendant ?? isCommitDescendant)(
-          binding.project.canonical_path, attempt.sourceCommit, main.after.head,
-        ).catch(() => false);
-        if (!containsSource) {
-          updateAttempt(db, commandId, { state: 'attention', last_error_code: 'TARGET_HEAD_STALE' }, options);
-          return { ok: false, code: 'TARGET_HEAD_STALE', humanActionRequired: true };
-        }
-        integratedCommit = main.after.head;
-        externalIntegration = main.after.head !== attempt.sourceCommit;
       }
       attempt = updateAttempt(db, commandId, {
         state: 'local_integrated',
-        integrated_commit: integratedCommit,
-        external_integration: externalIntegration ? 1 : 0,
+        integrated_commit: attempt.sourceCommit,
+        external_integration: 0,
         last_error_code: null,
         last_error_message: null,
       }, options);
@@ -644,19 +665,28 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
       // 探测会执行 clean 过滤器，因此必须先核对仓库配置。
       await assertMainAllowed(binding.project, options);
       const main = await probeMain(binding.project, options);
-      if (main.after.head !== attempt.integratedCommit || main.after.hasChanges) {
+      // Older local_integrated rows could hold an unreviewed descendant.
+      if (attempt.integratedCommit !== attempt.sourceCommit || main.after.branch !== attempt.targetBranch
+        || main.after.head !== attempt.integratedCommit || main.after.hasChanges) {
         updateAttempt(db, commandId, { state: 'attention', last_error_code: 'MAIN_CHANGED_AFTER_INTEGRATION' }, options);
-        return { ok: false, code: 'MAIN_CHANGED_AFTER_INTEGRATION', humanActionRequired: true };
+        return {
+          ok: false, code: 'MAIN_CHANGED_AFTER_INTEGRATION', humanActionRequired: true,
+          localIntegrated: true, integratedCommit: attempt.integratedCommit, pushed: false,
+        };
       }
-      assertWriteOwner();
-      assertLockHeld();
+      beforeWrite();
       try {
         await (options.pushIntegratedMain ?? pushIntegratedMain)(binding.project.canonical_path, {
+          beforeWrite,
           remote: attempt.remoteName,
+          targetFingerprint,
           branch: attempt.targetBranch,
+          commit: attempt.integratedCommit,
         });
       } catch (error) {
-        return retryableMergeError(db, attempt, 'INTEGRATION_PUSH_FAILED', error.message, options);
+        if (error?.beforeWriteRefused) throw error;
+        const failure = pushFailure(error, 'INTEGRATION_PUSH_FAILED');
+        return retryableMergeError(db, attempt, failure.code, failure.message, options);
       }
       await options.faultInjector?.('after_integration_push_before_persist', attempt);
       attempt = updateAttempt(db, commandId, {
@@ -679,7 +709,7 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
           pushed: true,
           mergedBySessionId: sessionId,
         },
-      }, options);
+      }, { ...options, assertApproval: beforeWrite });
       if (!receipt.ok) return retryableMergeError(db, attempt, receipt.code, 'Could not record integration receipt.', options);
       if (attempt.spaceId) {
         const space = readDevelopmentSpace(db, attempt.spaceId);
@@ -716,6 +746,13 @@ async function mergeApprovedSubmissionOnce(db, request = {}, options = {}) {
     }, options);
   } catch (error) {
     if (error?.simulateCrash) throw error;
+    if (error.conflict) {
+      return {
+        ok: false, code: error.code, ...error.conflict, humanActionRequired: true,
+        localIntegrated: Boolean(attempt.integratedCommit), integratedCommit: attempt.integratedCommit,
+        pushed: attempt.state === 'pushed',
+      };
+    }
     return retryableMergeError(db, readIntegrationAttempt(db, commandId), error.code ?? 'INTEGRATION_FAILED', error.message, options);
   } finally {
     releaseRepositoryLock(db, {

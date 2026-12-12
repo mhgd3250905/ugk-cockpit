@@ -122,6 +122,16 @@ test('反向界：standby 派发码仍由 work/accept 正常接手', async (t) =
   assert.equal(acceptedBody.status, 'waiting_for_instruction');
 });
 
+test('task instructions name the folder but never tell accept to send an unsupported field', async (t) => {
+  const f = await fixture(t);
+  const assignment = await createAssignment(f.service, f.project.projectId, {
+    clientRequestId: 'task', agent: 'Codex', mode: 'task', task: '验证项目目录提示',
+  });
+  assert.ok(assignment.message.includes(`项目目录：${f.root}`));
+  assert.doesNotMatch(assignment.message, /declaredWorkspace/);
+  assert.match(assignment.message, /ugk_work_accept/);
+});
+
 test('反向界：init 派发码仍由 work/init 正常开工', async (t) => {
   const f = await fixture(t);
   writeFileSync(path.join(f.root, 'WIP2.md'), 'second half-finished change\n');

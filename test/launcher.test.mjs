@@ -1,4 +1,5 @@
 import { withDeadline } from '../scripts/test-support/deadline.mjs';
+import { databaseLocationIdentity } from '../src/core/identity-migration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -854,7 +855,8 @@ function runShadowLauncher(shadow, envOverrides, timeoutMs = CHILD_TIMEOUT_MS) {
 // 复用路径的 mock：health 携带当前版本，shell 提供 cookie，dashboard 返回
 // 可控的项目集合，verify-service-data 才有完整的核对输入。LISTEN 句柄由
 // helper 自己注册清理，避免任何调用方遗漏导致测试进程挂起。
-function createMockCockpitService(t, port, { projects = [] } = {}) {
+function createMockCockpitService(t, port, dataDir, { projects = [] } = {}) {
+  const identity = databaseLocationIdentity(path.join(dataDir, 'cockpit.db'));
   const expectedVersion = readFileSync(path.join(repoRoot, 'VERSION'), 'utf8').trim();
   let dashboardRequests = 0;
   const server = createServer((req, res) => {
@@ -874,6 +876,7 @@ function createMockCockpitService(t, port, { projects = [] } = {}) {
     }
     if (url === '/api/v1/dashboard') {
       dashboardRequests += 1;
+      if (req.headers['x-ugk-verify-database'] === '1') res.setHeader('x-ugk-database-identity', identity);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, refreshedAt: new Date().toISOString(), projects, archivedProjects: [] }));
       return;
@@ -933,7 +936,7 @@ test('POSIX launcher reuses a healthy matching-version service after verifying i
   const dataDir = path.join(tempDir, 'data');
   writeEmptyCockpitDb(dataDir);
   const port = randomListenPort();
-  const mock = createMockCockpitService(t, port);
+  const mock = createMockCockpitService(t, port, dataDir);
   await mock.ready;
 
   const result = await runLauncherSh({
@@ -1061,7 +1064,7 @@ test('POSIX launcher refuses to reuse a matching-version service whose project r
   writeEmptyCockpitDb(savedDir);
   saveDataDirectory(shadow, savedDir);
   const port = randomListenPort();
-  const mock = createMockCockpitService(t, port, { projects: [{ id: 'ghost-project' }] });
+  const mock = createMockCockpitService(t, port, savedDir, { projects: [{ id: 'ghost-project' }] });
   await mock.ready;
 
   const result = await runShadowLauncher(shadow, {

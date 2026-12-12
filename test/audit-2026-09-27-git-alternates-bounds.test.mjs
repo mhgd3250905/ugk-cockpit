@@ -6,6 +6,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -52,15 +54,52 @@ test('a dangling alternate is dropped instead of breaking every observation', as
   assert.equal(result.coherence, 'coherent');
 });
 
+function interceptRealpath(t, intercept) {
+  const original = fsPromises.realpath;
+  const mock = t.mock.method(fsPromises, 'realpath', (candidate, ...args) =>
+    intercept(candidate) ?? original(candidate, ...args));
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+test('local alternates share one absolute deadline across the entire list', async (t) => {
+  const { base, repo, write } = repository(t);
+  const entries = ['one', 'two'].map((name) => path.join(base, name));
+  write(entries.map((item) => item.replaceAll('\\', '/')).join('\n') + '\n');
+  const calls = [];
+  const pending = [];
+  t.after(() => pending.forEach(clearTimeout));
+  interceptRealpath(t, (candidate) => {
+    if (!entries.includes(path.normalize(candidate))) return undefined;
+    calls.push(candidate);
+    // Each lookup would finish on its own, but the two cannot both fit.
+    return new Promise((resolve) => pending.push(setTimeout(() => resolve(candidate), 1_400)));
+  });
+  await assert.rejects(probeGitWorktree(repo, { timeoutMs: 2_000 }), { code: 'GIT_ALTERNATE_UNRESOLVED' });
+  assert.equal(calls.length, 2);
+});
+
 test('an unreachable alternate refuses the observation inside one shared budget', async (t) => {
   const { repo, write } = repository(t);
+  const attempted = [];
+  if (process.platform === 'win32') {
+    interceptRealpath(t, (candidate) => {
+      if (path.normalize(candidate).startsWith('\\\\')) {
+        attempted.push(candidate);
+        return Promise.reject(new Error('Unexpected network lookup.'));
+      }
+      return undefined;
+    });
+  }
   // TEST-NET-1 has no host to answer. Git itself cannot work with such an entry
   // either, so the honest contract is not "this succeeds" but "this returns,
   // with a reason": the observation must fail diagnosably inside its own budget
   // instead of parking a thread pool worker forever.
-  // Platform note: POSIX resolves an unroutable //host path to ENOENT without
-  // waiting, so only the Windows runner really exercises the timeout branch; the
-  // assertions below hold either way.
+  // Windows must refuse UNC without leaving a realpath worker blocked.
+  // POSIX can drop a nonexistent //host directory as a dangling local path.
   write(['//192.0.2.1/ugk-nope/objects', '//192.0.2.1/ugk-nope-two/objects'].join('\n') + '\n');
   const budgetMs = 1_000;
   const started = Date.now();
@@ -74,11 +113,12 @@ test('an unreachable alternate refuses the observation inside one shared budget'
     neverReturned,
   ]);
   const elapsed = Date.now() - started;
+  assert.deepEqual(attempted, [], 'UNC alternates must be refused before scheduling realpath');
   assert.notEqual(outcome, 'NEVER-RETURNED', 'the observation never settled');
-  // Two unreachable entries share one budget: per-entry budgets would need 2x
-  // or more, and the file may name up to 64 of them.
+  // Includes the subprocess discovery cost before object directory checks.
   assert.ok(elapsed < budgetMs * 3, `aggregate budget exceeded: ${elapsed}ms for a ${budgetMs}ms budget`);
-  assert.ok(outcome === 'GIT_ALTERNATE_UNRESOLVED' || outcome === '128' || outcome === 'resolved',
+  assert.ok(outcome === 'GIT_ALTERNATE_UNRESOLVED' || outcome === 'GIT_COMMAND_TIMEOUT'
+    || (process.platform !== 'win32' && outcome === 'resolved'),
     `unexpected answer ${JSON.stringify(outcome)}`);
 });
 
@@ -90,6 +130,11 @@ test('a reachable alternate is still reported so path authorization can see it',
   const result = await probeGitWorktree(repo);
   assert.ok(result.objectDirectories.some((item) => item.startsWith(inside)),
     `expected ${inside} in ${JSON.stringify(result.objectDirectories)}`);
+  if (process.platform === 'win32') {
+    write(`${path.toNamespacedPath(inside)}\n`);
+    const extended = await probeGitWorktree(repo);
+    assert.ok(extended.objectDirectories.includes(realpathSync(inside)));
+  }
 
   // An unreachable-but-named path is dropped, and the oversized metadata guard
   // that already existed keeps its verdict.

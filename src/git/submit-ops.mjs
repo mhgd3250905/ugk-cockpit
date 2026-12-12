@@ -152,11 +152,35 @@ export async function isCommitDescendant(worktreePath, ancestor, descendant, ove
   return result.exitCode === 0;
 }
 
-export async function pushSubmissionBranch(worktreePath, { remote, branch, ...overrides }) {
-  await assertSafePushTarget(worktreePath, remote, overrides);
-  await git(
-    worktreePath,
-    [...mirrorResetArguments(remote), 'push', '--set-upstream', remote, `refs/heads/${branch}:refs/heads/${branch}`],
-    options(overrides),
-  );
+export async function pushSubmissionBranch(worktreePath, {
+  remote, branch, commit, targetFingerprint, beforeWrite, ...overrides
+}) {
+  const target = await assertSafePushTarget(worktreePath, remote, overrides);
+  if (targetFingerprint !== undefined && targetFingerprint !== target.fingerprint) {
+    throw Object.assign(new Error('The push destination changed.'), { code: 'PUSH_TARGET_CHANGED' });
+  }
+  // Journaled writes always supply the frozen commit. Direct Git callers
+  // without a journal resolve once. Never let push re-read a moving branch.
+  const ref = `refs/heads/${branch}`;
+  const source = commit === undefined
+    ? (await git(worktreePath, ['rev-parse', '--verify', ref], options(overrides))).stdout
+    : commit;
+  assertCommitId(source, 'commit');
+  try {
+    await git(
+      worktreePath,
+      [...mirrorResetArguments(remote), 'push', '--no-follow-tags', '--', target.url, `${source}:${ref}`],
+      {
+        ...options(overrides),
+        beforeWrite: () => {
+          try { beforeWrite?.(); }
+          catch (error) { throw Object.assign(error, { beforeWriteRefused: true }); }
+        },
+      },
+    );
+  } catch (error) {
+    if (error?.beforeWriteRefused || error?.code === 'GIT_COMMAND_TIMEOUT') throw error;
+    // Node includes the entire git argv (now including the URL) in its error.
+    throw Object.assign(new Error('Git push could not be confirmed.'), { code: 'PUSH_FAILED' });
+  }
 }

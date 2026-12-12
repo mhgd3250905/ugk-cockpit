@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -11,18 +11,23 @@ import {
   readIntegrationAttempt,
   recordSessionIntegrationReview,
 } from '../src/core/integration-service.mjs';
-import { claimSubmission, createSubmission, readIntegrationClaim, readSubmission } from '../src/core/integrations.mjs';
+import {
+  claimSubmission, createSubmission, readIntegrationClaim, readSubmission, recordIntegrationReview,
+} from '../src/core/integrations.mjs';
 import { registerProject, worktreeIdFor } from '../src/core/projects.mjs';
 import { startWriteRun } from '../src/core/runs.mjs';
 import { createDevelopmentSpace, readDevelopmentSpace } from '../src/core/spaces.mjs';
 import { submitDevelopmentSpace } from '../src/core/submission-service.mjs';
-import { probeGitWorktree } from '../src/git/probe.mjs';
+import { probeGitWorktree, safeGitEnvironment } from '../src/git/probe.mjs';
 import { pushIntegratedMain } from '../src/git/integration-ops.mjs';
 import { appendProgressEvent } from '../src/core/assignments.mjs';
 import { createRelay, resumeRelay } from '../src/core/relays.mjs';
 
+// Match the service's Git configuration even when a Windows runner defaults
+// to CRLF. Otherwise a checkout can look dirty once the index stat cache expires.
 const git = (cwd, args) => execFileSync('git', args, {
   cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  env: safeGitEnvironment(), timeout: 30_000, maxBuffer: 1024 * 1024,
 }).trim();
 
 function snapshot(observation) {
@@ -41,6 +46,11 @@ function snapshot(observation) {
 
 async function fixture(t, { journalOnly = false } = {}) {
   const container = mkdtempSync(path.join(os.tmpdir(), 'ugk-integrate-'));
+  let db;
+  t.after(() => {
+    db?.close();
+    rmSync(container, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const mainPath = path.join(container, 'main');
   const spacePath = path.join(container, 'space');
   const remotePath = path.join(container, 'remote.git');
@@ -55,7 +65,7 @@ async function fixture(t, { journalOnly = false } = {}) {
   git(mainPath, ['push', '--set-upstream', 'origin', 'main']);
   git(mainPath, ['worktree', 'add', '-b', 'cockpit/work/integration-test', spacePath, 'HEAD']);
 
-  const db = openCockpitDatabase(path.join(container, 'cockpit.db'));
+  db = openCockpitDatabase(path.join(container, 'cockpit.db'));
   const mainObservation = await probeGitWorktree(mainPath);
   const spaceObservation = await probeGitWorktree(spacePath);
   const mainWorktreeId = worktreeIdFor(mainObservation.worktreeIdentity);
@@ -149,10 +159,6 @@ async function fixture(t, { journalOnly = false } = {}) {
   }
   assert.equal(submitted.ok, true, JSON.stringify(submitted));
 
-  t.after(() => {
-    db.close();
-    rmSync(container, { recursive: true, force: true });
-  });
   return {
     db, mainPath, spacePath, remotePath,
     projectId: project.projectId,
@@ -213,6 +219,16 @@ test('transfer freeze prevents merge and subsequent push at write boundaries', a
 
 test('main session claims, reviews, fast-forwards, pushes, receipts, and replays idempotently', async (t) => {
   const f = await fixture(t);
+  const timedOut = {
+    isCommitDescendant: async () => { throw Object.assign(new Error('deadline'), { code: 'GIT_COMMAND_TIMEOUT' }); },
+  };
+  const interruptedReview = await beginIntegrationReview(f.db, {
+    commandId: 'begin-review', sessionId: 'session-main', submissionId: f.submissionId,
+    expectedRevision: 2, expectedSubmissionRevision: 0,
+  }, timedOut);
+  assert.equal(interruptedReview.code, 'GIT_COMMAND_TIMEOUT');
+  assert.equal(interruptedReview.retryable, true);
+  assert.equal(readSubmission(f.db, f.submissionId).status, 'pending');
   const { begun, reviewed } = await approve(f);
   const reviewReplay = await recordSessionIntegrationReview(f.db, {
     commandId: 'record-review',
@@ -241,6 +257,12 @@ test('main session claims, reviews, fast-forwards, pushes, receipts, and replays
     expectedClaimRevision: reviewed.claimRevision,
     summary: '审核通过并接入主项目',
   };
+  const interruptedMerge = await mergeApprovedSubmission(f.db, request, timedOut);
+  assert.equal(interruptedMerge.code, 'GIT_COMMAND_TIMEOUT');
+  assert.equal(interruptedMerge.retryable, true);
+  assert.equal(interruptedMerge.localIntegrated, false);
+  assert.equal(interruptedMerge.pushed, false);
+  assert.equal(readIntegrationAttempt(f.db, request.commandId).state, 'prepared');
   const merged = await mergeApprovedSubmission(f.db, request);
   assert.equal(merged.ok, true, JSON.stringify(merged));
   assert.equal(merged.localIntegrated, true);
@@ -343,6 +365,173 @@ test('begin command binds the main-session revision as well as the submission re
   );
   assert.equal(readSubmission(f.db, f.submissionId).activeClaim.claimant, 'session:session-main');
   assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM integration_claims').get().count, 1);
+});
+
+async function approvedMerge(t) {
+  const f = await fixture(t, { journalOnly: true });
+  const { begun, reviewed } = await approve(f);
+  const request = {
+    commandId: 'merge-exact', sessionId: 'session-main', submissionId: f.submissionId,
+    claimId: begun.claimId, expectedRevision: 2, expectedSubmissionRevision: reviewed.submissionRevision,
+    expectedClaimRevision: reviewed.claimRevision, summary: '只合入审核过的版本',
+  };
+  const remoteHead = () => git(f.remotePath, ['rev-parse', 'refs/heads/main']);
+  return { ...f, request, remoteHead, base: remoteHead() };
+}
+
+function reviseVerdict(f) {
+  return {
+    commandId: 'review-again', sessionId: 'session-main', submissionId: f.submissionId,
+    claimId: f.request.claimId, expectedRevision: 2, expectedClaimRevision: f.request.expectedClaimRevision,
+    verdict: 'rejected', summary: '发现回归，撤回通过结论', findings: ['regression'], checks: [],
+  };
+}
+
+test('a switch during ancestry validation never advances an unrelated branch at the same commit', async (t) => {
+  const f = await approvedMerge(t);
+  const result = await mergeApprovedSubmission(f.db, f.request, {
+    isCommitDescendant: async () => {
+      git(f.mainPath, ['switch', '-c', 'hold']);
+      return true;
+    },
+  });
+  assert.equal(result.code, 'MAIN_BRANCH_CHANGED', JSON.stringify(result));
+  assert.equal(git(f.mainPath, ['rev-parse', 'refs/heads/hold']), f.base);
+  assert.equal(git(f.mainPath, ['rev-parse', 'refs/heads/main']), f.base);
+  assert.equal(f.remoteHead(), f.base);
+  assert.equal(readIntegrationAttempt(f.db, f.request.commandId).receiptId, null);
+  git(f.mainPath, ['switch', 'main']);
+  const replay = await mergeApprovedSubmission(f.db, f.request);
+  assert.equal(replay.ok, true, JSON.stringify(replay));
+  assert.equal(f.remoteHead(), f.sourceCommit);
+});
+
+test('an in-flight merge cannot silently overwrite a competing rejection', async (t) => {
+  const f = await approvedMerge(t);
+  let competingReview;
+  const result = await mergeApprovedSubmission(f.db, f.request, {
+    isCommitDescendant: async () => {
+      competingReview = await recordSessionIntegrationReview(f.db, reviseVerdict(f));
+      return true;
+    },
+  });
+  assert.equal(competingReview.code, 'INTEGRATION_IN_PROGRESS', JSON.stringify(competingReview));
+  assert.equal(competingReview.retryable, true);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(f.remoteHead(), f.sourceCommit);
+  assert.equal(readSubmission(f.db, f.submissionId).status, 'integrated');
+});
+
+test('a changed verdict after a failed push stops the original integration retry', async (t) => {
+  const f = await approvedMerge(t);
+  const offline = await mergeApprovedSubmission(f.db, f.request, {
+    pushIntegratedMain: async () => { throw new Error('offline'); },
+  });
+  assert.equal(offline.code, 'INTEGRATION_PUSH_FAILED');
+  const revised = recordIntegrationReview(f.db, reviseVerdict(f));
+  assert.equal(revised.ok, true, JSON.stringify(revised));
+  const retry = await mergeApprovedSubmission(f.db, f.request);
+  assert.equal(f.remoteHead(), f.base);
+  assert.equal(retry.code, 'INTEGRATION_REVISION_CONFLICT');
+  assert.equal(retry.localIntegrated, true);
+  assert.equal(retry.pushed, false);
+  assert.equal(retry.currentClaimRevision, revised.revision);
+  assert.equal(readSubmission(f.db, f.submissionId).status, 'rejected');
+  assert.equal(readIntegrationAttempt(f.db, f.request.commandId).receiptId, null);
+});
+
+test('fast-forward protects a colliding ignored file and retries after it is moved aside', async (t) => {
+  const f = await approvedMerge(t);
+  const file = path.join(f.mainPath, 'feature.txt');
+  writeFileSync(path.join(f.mainPath, '.git', 'info', 'exclude'), 'feature.txt\n');
+  writeFileSync(file, 'local only\n');
+  assert.equal(git(f.mainPath, ['status', '--porcelain']), '');
+  const result = await mergeApprovedSubmission(f.db, f.request);
+  assert.equal(readFileSync(file, 'utf8'), 'local only\n');
+  assert.equal(result.code, 'MAIN_FAST_FORWARD_FAILED');
+  assert.equal(result.retryable, true);
+  assert.equal(git(f.mainPath, ['rev-parse', 'HEAD']), f.base);
+  assert.equal(f.remoteHead(), f.base);
+  assert.equal(readIntegrationAttempt(f.db, f.request.commandId).state, 'prepared');
+  rmSync(file);
+  const retry = await mergeApprovedSubmission(f.db, f.request);
+  assert.equal(retry.ok, true, JSON.stringify(retry));
+  assert.equal(f.remoteHead(), f.sourceCommit);
+});
+
+test('integration retry in a new process cannot redirect an approved push to a different origin', async (t) => {
+  const f = await approvedMerge(t);
+  const offline = await mergeApprovedSubmission(f.db, f.request, {
+    pushIntegratedMain: async () => { throw new Error('offline'); },
+  });
+  assert.equal(offline.code, 'INTEGRATION_PUSH_FAILED');
+  const other = path.join(path.dirname(f.mainPath), 'other.git');
+  git(f.mainPath, ['init', '--bare', other]);
+  git(f.mainPath, ['remote', 'set-url', 'origin', other]);
+  const retry = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '--eval', `
+    import { openCockpitDatabase } from '${new URL('../src/core/database.mjs', import.meta.url)}';
+    import { mergeApprovedSubmission } from '${new URL('../src/core/integration-service.mjs', import.meta.url)}';
+    const db = openCockpitDatabase(process.argv[1]);
+    try { console.log(JSON.stringify(await mergeApprovedSubmission(db, JSON.parse(process.argv[2])))); }
+    finally { db.close(); }
+  `, path.join(path.dirname(f.mainPath), 'cockpit.db'), JSON.stringify(f.request)], {
+    cwd: f.mainPath, windowsHide: true, encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024,
+  }));
+  assert.equal(git(other, ['branch', '--list']), '');
+  assert.equal(f.remoteHead(), f.base);
+  assert.equal(retry.code, 'PUSH_TARGET_CHANGED');
+  assert.equal(retry.localIntegrated, true);
+  assert.equal(retry.pushed, false);
+  assert.equal(readIntegrationAttempt(f.db, f.request.commandId).receiptId, null);
+
+  git(f.mainPath, ['remote', 'set-url', 'origin', f.remotePath]);
+  const recovered = await mergeApprovedSubmission(f.db, f.request);
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(f.remoteHead(), f.sourceCommit);
+  git(f.mainPath, ['remote', 'set-url', 'origin', other]);
+  assert.deepEqual(await mergeApprovedSubmission(f.db, f.request), recovered);
+  assert.equal(git(other, ['branch', '--list']), '');
+});
+
+test('integration retry refuses a different branch at the same commit', async (t) => {
+  const f = await approvedMerge(t);
+  const offline = await mergeApprovedSubmission(f.db, f.request, {
+    pushIntegratedMain: async () => { throw new Error('offline'); },
+  });
+  assert.equal(offline.code, 'INTEGRATION_PUSH_FAILED');
+  git(f.mainPath, ['commit', '--allow-empty', '-m', 'not reviewed']);
+  git(f.mainPath, ['switch', '-c', 'parked', f.sourceCommit]);
+  const retry = await mergeApprovedSubmission(f.db, f.request);
+  assert.equal(f.remoteHead(), f.base);
+  assert.equal(retry.code, 'MAIN_CHANGED_AFTER_INTEGRATION');
+  assert.equal(retry.localIntegrated, true);
+  assert.equal(retry.pushed, false);
+  assert.equal(readIntegrationAttempt(f.db, f.request.commandId).receiptId, null);
+});
+
+test('an unrelated descendant after approval is not an authorized integration', async (t) => {
+  const f = await approvedMerge(t);
+  git(f.mainPath, ['merge', '--ff-only', f.sourceCommit]);
+  git(f.mainPath, ['commit', '--allow-empty', '-m', 'not reviewed']);
+  assert.equal(readFileSync(path.join(f.mainPath, 'feature.txt'), 'utf8'), 'ready\n');
+  const result = await mergeApprovedSubmission(f.db, f.request);
+  assert.equal(f.remoteHead(), f.base);
+  assert.equal(result.code, 'TARGET_HEAD_STALE');
+  assert.equal(readIntegrationAttempt(f.db, f.request.commandId).receiptId, null);
+});
+
+test('integration sends only the approved commit if main moves inside the push window', async (t) => {
+  const f = await approvedMerge(t);
+  const result = await mergeApprovedSubmission(f.db, f.request, {
+    pushIntegratedMain: (cwd, args) => {
+      git(cwd, ['commit', '--allow-empty', '-m', 'later work']);
+      return pushIntegratedMain(cwd, args);
+    },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(f.remoteHead(), f.sourceCommit);
+  assert.equal(result.integratedCommit, f.sourceCommit);
+  assert.notEqual(git(f.mainPath, ['rev-parse', 'HEAD']), f.sourceCommit);
 });
 
 test('main push failure preserves local integration and the same command resumes only push', async (t) => {

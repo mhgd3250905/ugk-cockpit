@@ -66,6 +66,7 @@ export const DELIVERY_ERROR_MESSAGES = {
   REMOTE_BRANCH_NOT_FOUND: ['远端还没有这条工作线，无法核对它的最新状态。', '本地成果保持不变；请确认远端分支名或使用新的预检结果，不要强推创建。'],
   UNSAFE_REMOTE_NAME: ['这个远端名称不能安全地用于自动送审。', '平台没有连接该远端；请在仓库里改用普通的远端名称后重新预检。'],
   GIT_BUFFER_LIMIT_EXCEEDED: ['本地 Git 返回的内容超出安全读取上限，送审状态未能核验。', '平台没有依据这份不完整的结果继续判断；请按回执确认本地成果，再重新预检或用原操作号恢复。'],
+  GIT_COMMAND_TIMEOUT: ['本地 Git 命令超时，送审结果未能确认。', '请检查磁盘和远端连接，核对本地提交及远端记录。'],
   PATH_OUTSIDE_SCOPE: ['送审用的路径跳出了已授权的文件夹，已停止访问。', '平台已停止这条路径上的后续动作；请先在项目页确认代码位置的授权。'],
   PATH_CHANGED: ['送审用的路径在确认后发生变化，已停止访问。', '平台已停止这条路径上的后续动作；请按回执确认本地成果，恢复原位置或走「确认新代码位置」后再重新预检。'],
   REPARSE_POINT: ['送审用的路径经过了链接或 junction，已停止访问。', '平台已停止这条路径上的后续动作；请选择项目的真实文件夹而不是快捷方式后重新预检。'],
@@ -73,7 +74,7 @@ export const DELIVERY_ERROR_MESSAGES = {
   PATH_NOT_AUTHORIZED: ['这个代码位置还没有获得访问授权。', '平台没有读取该文件夹；请在项目页重新选择并确认授权后重试。'],
   PUSH_REMOTE_AMBIGUOUS: ['无法确定这份代码的推送目的地。', '平台已停止后续送审动作；请先在仓库里确认 origin/推送地址或在项目页确认归属。'],
   SOURCE_COMMIT_MISMATCH: ['要保存的提交与预检时核对的成果不是同一个。', '平台没有把它记为已送审；请用新的预检结果重新送审，不要手工填入提交号。'],
-  GIT_ALTERNATE_UNRESOLVED: ['这份代码的 Git 对象指向了无法解析的 alternates 位置。', '平台已停止后续对象核验；请先确认 Git 对象目录的真实位置。'],
+  GIT_ALTERNATE_UNRESOLVED: ['这份代码引用了无法安全核验的 Git 对象目录。', '请核对 alternates 的本地路径。Windows 不支持在这里引用网络共享路径，请改用完整的本地仓库。'],
   GIT_METADATA_TOO_LARGE: ['这份代码的 Git 元数据超出可安全读取的上限。', '平台没有依据未经核验的状态送审；请先处理异常膨胀的 Git 元数据（例如超长提交信息或巨型 packed 文件）再重新预检。'],
 };
 
@@ -82,7 +83,7 @@ export const DELIVERY_ERROR_MESSAGES = {
 // recover; use the same result fields that submitDelivery returns to callers.
 const RECOVERY_GUIDED_ERRORS = new Set([
   'CREDENTIALS_IN_REMOTE_URL', 'PATH_OUTSIDE_SCOPE',
-  'PUSH_REMOTE_AMBIGUOUS', 'GIT_ALTERNATE_UNRESOLVED',
+  'PUSH_REMOTE_AMBIGUOUS', 'GIT_ALTERNATE_UNRESOLVED', 'GIT_COMMAND_TIMEOUT',
 ]);
 
 export function deliveryResponse(result) {

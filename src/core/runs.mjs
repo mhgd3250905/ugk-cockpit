@@ -55,7 +55,7 @@ function assertFrozenIntent(command, intent) {
   return JSON.parse(command.request_json);
 }
 
-export function startWriteRun(db, request, { faultInjector } = {}) {
+export function startWriteRun(db, request, { faultInjector, inTransaction = false } = {}) {
   const {
     commandId,
     worktreeId,
@@ -74,11 +74,12 @@ export function startWriteRun(db, request, { faultInjector } = {}) {
     kind: 'run.start',
     request: commandRequest,
     runId,
+    inTransaction,
   });
   const terminal = terminalCommandResult(begun.command);
   if (terminal) return terminal;
 
-  const result = withImmediateTransaction(db, () => {
+  const operation = () => {
     const current = readCommand(db, commandId);
     const replay = terminalCommandResult(current);
     if (replay) return replay;
@@ -206,8 +207,9 @@ export function startWriteRun(db, request, { faultInjector } = {}) {
     `).run(canonicalJson(response), runId, now(), commandId);
     faultInjector?.('start.after_command_commit_before_transaction_commit');
     return response;
-  });
-  if (result.ok) faultInjector?.('start.after_transaction_commit_before_response');
+  };
+  const result = inTransaction ? operation() : withImmediateTransaction(db, operation);
+  if (result.ok && !inTransaction) faultInjector?.('start.after_transaction_commit_before_response');
   return result;
 }
 

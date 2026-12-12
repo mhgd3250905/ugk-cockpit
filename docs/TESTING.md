@@ -8,11 +8,11 @@
 
 `npm test` 保持 Node 的全量自动发现，包含 Phase 0；两个独立文件进程并行，文件内部保持默认串行，环境变量和模块状态不共用。也保留 `npm test -- test/某文件.test.mjs` 的定向用法。所有入口先检查测试目录和声明，防止空测试绿灯。裁撤测试或变更编排后统一完成一次完整门禁，核对发现范围、清单无重复/缺失以及错误退出码传播；不能把冗余测试移出发现范围来伪装删除。
 
-CI、合并和发布前才运行完整套件。CI 先在快速 job 执行快组和实际 `npm run build:web`，成功后由两个独立 Windows runner 执行 `npm test -- --test-shard=1/2 --test-reporter=tap` 与 `npm test -- --test-shard=2/2 --test-reporter=tap`，每片使用两个隔离文件进程。两片合计完整覆盖，每项在完整门禁中执行一次（快组会先额外提供反馈）；两片均成功才算完整门禁通过，任一失败不取消另一片。同一候选完整套件已包含 Phase 0，不再运行第二遍；`npm run test:phase0` 保留用于独立诊断。完整门禁失败不得由快组通过替代。
+CI、合并和发布前才运行完整套件。CI 先在快速 job 执行快组和实际 `npm run build:web`，成功后由两个独立 Windows runner 执行 `npm test -- --test-shard=1/2 --test-reporter=tap` 与 `npm test -- --test-shard=2/2 --test-reporter=tap`，每片继承 `package.json` 中的 `--test-concurrency=2`，最多并行运行两个测试文件。两片合计完整覆盖，每项在完整门禁中执行一次（快组会先额外提供反馈）；两片均成功才算完整门禁通过，任一失败不取消另一片。同一候选完整套件已包含 Phase 0，不再运行第二遍；`npm run test:phase0` 保留用于独立诊断。完整门禁失败不得由快组通过替代。
 
 TAP 输出保留测试子进程的退出码、信号和异常详情。遇到文件级 `test failed` 时先保留日志并检查这些字段；默认 spec 输出可能隐藏退出信息，单文件通过或换文件失败都不能证明根因已修复。已知验收结果及未解问题见[阶段记录](PHASE1_VERTICAL_SLICE.md#测试反馈提速与门禁文档收口2026-09-28pr-28无版本变更)。
 
-断言「Git 没有执行仓库自带的转换驱动」（靠标记文件不存在来证明闸门提前拒绝）的用例，必须先证明这条驱动在本机能产生该标记，否则被拒绝的形状与失效的夹具在结果上同形。实测：Git 对非 `required` 的过滤器**完全不报失败**——驱动体缺失、退出码非零、写不出标记，`git status` 与 `git add` 都仍返回 0；只有 `filter.<name>.required = true` 才会得到 `external filter ... failed`。因此能力证明不能靠退出码推断，也不要各文件再复制一份夹具构造：共享入口是 `scripts/test-support/hostile-driver.mjs`，驱动体只用 `hostileDriverBody`（绝对解释器路径 + base64 携带标记路径），控制只用 `assertCleanDriverRunsHere`（在被审仓库里用 `git add` 新文件这一 Git 无法回避的触发点跑它自己配置的驱动）与 `assertDriverAttributeBound`（`git check-attr` 取该路径解析出的驱动名并**全等**比较）。不要用只读 `git status` 是否重清洗来当证据——那是 Git 的 stat 缓存启发式，实测不确定。会写出文件的方向（`worktree add`、真实移动工作树的合并、`push` 时的 `remote.*.receivepack`）请优先用「同仓库、同驱动、不受拦截直接跑一次，标记必须出现」的同流程对照，它比通用能力证明更强。写方向的操作请优先用「同仓库、同驱动、不受拦截直接跑一次，标记必须出现」的同流程对照。
+断言「Git 没有执行仓库自带的转换驱动」（靠标记文件不存在来证明闸门提前拒绝）的用例，必须先证明这条驱动在本机能产生该标记，否则被拒绝的形状与失效的夹具在结果上同形。实测：Git 对非 `required` 的过滤器**完全不报失败**——驱动体缺失、退出码非零、写不出标记，`git status` 与 `git add` 都仍返回 0；只有 `filter.<name>.required = true` 才会得到 `external filter ... failed`。因此能力证明不能靠退出码推断，也不要各文件再复制一份夹具构造：共享入口是 `scripts/test-support/hostile-driver.mjs`，驱动体只用 `hostileDriverBody`（绝对解释器路径 + base64 携带标记路径），控制只用 `assertCleanDriverRunsHere`（在被审仓库里用 `git add` 新文件这一 Git 无法回避的触发点跑它自己配置的驱动）与 `assertDriverAttributeBound`（`git check-attr` 取该路径解析出的驱动名并**全等**比较）。不要用只读 `git status` 是否重清洗来当证据——那是 Git 的 stat 缓存启发式，实测不确定。会写出文件的方向（`worktree add`、真实移动工作树的合并、`push` 时的 `remote.*.receivepack`）请优先用「同仓库、同驱动、不受拦截直接跑一次，标记必须出现」的同流程对照，它比通用能力证明更强。
 
 纯文档收口按 `AGENTS.md` 运行快组，再检查受影响的本地链接、命令与事实引用。没有运行时代码、测试、依赖或构建配置变化时，不额外创建完整合并候选；完整测试与构建沿用明确绑定提交的已有证据，注明本次未重跑。普通实现按首段执行；只有准备合并/发布候选，或裁撤测试/修改编排时，才按前述完整门禁执行。
 

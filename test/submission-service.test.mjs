@@ -51,6 +51,11 @@ function snapshot(observation) {
 
 async function fixture(t, { withRemote = true } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ugk-submit-'));
+  let db;
+  t.after(() => {
+    db?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const mainPath = path.join(root, 'main');
   const spacePath = path.join(root, 'space');
   const remotePath = path.join(root, 'remote.git');
@@ -67,7 +72,7 @@ async function fixture(t, { withRemote = true } = {}) {
   }
   git(mainPath, ['worktree', 'add', '-b', 'cockpit/work/submit-test', spacePath, 'HEAD']);
 
-  const db = openCockpitDatabase(path.join(root, 'cockpit.db'));
+  db = openCockpitDatabase(path.join(root, 'cockpit.db'));
   const mainObservation = await probeGitWorktree(mainPath);
   const sourceObservation = await probeGitWorktree(spacePath);
   const registered = registerProject(db, {
@@ -113,10 +118,6 @@ async function fixture(t, { withRemote = true } = {}) {
   });
   assert.equal(started.ok, true);
 
-  t.after(() => {
-    db.close();
-    rmSync(root, { recursive: true, force: true });
-  });
   return {
     root,
     db,
@@ -218,6 +219,104 @@ test('push failure preserves the local commit and same command resumes only the 
   assert.equal(second.ok, true, JSON.stringify(second));
   assert.equal(git(f.spacePath, ['rev-parse', 'HEAD']), savedHead);
   assert.equal(pushes, 2);
+});
+
+test('submission rechecks the effective push URL and refuses an unfinished attempt without its target', async (t) => {
+  const f = await fixture(t);
+  writeFileSync(path.join(f.spacePath, 'feature.txt'), 'submit\n');
+  const request = { commandId: 'target-drift', sessionId: f.sessionId, expectedRevision: 2, summary: '送审' };
+  const offline = await submitDevelopmentSpace(f.db, request, {
+    pushSubmissionBranch: async () => { throw new Error('raw Git error with private location'); },
+  });
+  assert.equal(offline.code, 'PUSH_FAILED');
+  const saved = readSubmissionAttempt(f.db, request.commandId);
+  const other = path.join(f.root, 'another.git');
+  git(f.mainPath, ['init', '--bare', other]);
+  git(f.spacePath, ['remote', 'set-url', '--push', 'origin', other]);
+  const retry = await submitDevelopmentSpace(f.db, request);
+  assert.equal(git(other, ['branch', '--list']), '');
+  assert.equal(retry.code, 'PUSH_TARGET_CHANGED');
+  assert.equal(retry.localSaved, true);
+  assert.equal(retry.pushed, false);
+  assert.doesNotMatch(JSON.stringify([offline, saved]), /private location/);
+  const receipt = f.db.prepare("SELECT * FROM commands WHERE kind = 'git.push_target'").get();
+  assert.ok(receipt);
+  assert.doesNotMatch(JSON.stringify(receipt), /remote\.git/);
+  f.db.prepare('DELETE FROM commands WHERE id = ?').run(receipt.id);
+  git(f.spacePath, ['remote', 'set-url', '--push', 'origin', f.remotePath]);
+  const legacy = await submitDevelopmentSpace(f.db, request);
+  assert.equal(legacy.code, 'PUSH_TARGET_UNVERIFIED');
+  assert.equal(git(f.remotePath, ['branch', '--list', f.branch]), '');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM submissions').get().n, 0);
+});
+
+test('multiple safe push URLs stop submission before saving or sending any code', async (t) => {
+  const f = await fixture(t);
+  const other = path.join(f.root, 'another.git');
+  git(f.mainPath, ['init', '--bare', other]);
+  for (const url of [f.remotePath, other]) git(f.spacePath, ['config', '--add', 'remote.origin.pushurl', url]);
+  writeFileSync(path.join(f.spacePath, 'feature.txt'), 'submit\n');
+  const result = await submitDevelopmentSpace(f.db, {
+    commandId: 'ambiguous', sessionId: f.sessionId, expectedRevision: 2, summary: '送审',
+  });
+  assert.equal(git(other, ['branch', '--list']), '');
+  assert.equal(git(f.remotePath, ['branch', '--list', f.branch]), '');
+  assert.equal(git(f.spacePath, ['rev-parse', 'HEAD']), f.baseHead);
+  assert.equal(result.code, 'PUSH_REMOTE_AMBIGUOUS');
+});
+
+test('the final push uses the checked URL even if the remote moves at the write boundary', async (t) => {
+  const f = await fixture(t);
+  const other = path.join(f.root, 'another.git');
+  git(f.mainPath, ['init', '--bare', other]);
+  let checked = false;
+  await pushSubmissionBranch(f.spacePath, {
+    remote: 'origin', branch: f.branch, commit: f.baseHead,
+    beforeWrite() {
+      checked = true;
+      git(f.spacePath, ['remote', 'set-url', 'origin', other]);
+    },
+  });
+  assert.equal(checked, true);
+  assert.equal(git(other, ['branch', '--list']), '');
+  assert.equal(git(f.remotePath, ['rev-parse', `refs/heads/${f.branch}`]), f.baseHead);
+});
+
+test('submission retry refuses a different branch even at the saved commit', async (t) => {
+  const f = await fixture(t);
+  writeFileSync(path.join(f.spacePath, 'feature.txt'), 'submit\n');
+  const request = {
+    commandId: 'branch-drift', sessionId: f.sessionId, expectedRevision: 2, summary: '保存后换线',
+  };
+  const offline = await submitDevelopmentSpace(f.db, request, {
+    pushSubmissionBranch: async () => { throw new Error('offline'); },
+  });
+  assert.equal(offline.code, 'PUSH_FAILED');
+  const saved = git(f.spacePath, ['rev-parse', 'HEAD']);
+  git(f.spacePath, ['commit', '--allow-empty', '-m', 'unrelated']);
+  git(f.spacePath, ['switch', '-c', 'parked', saved]);
+  const result = await submitDevelopmentSpace(f.db, request);
+  assert.equal(git(f.remotePath, ['branch', '--list', f.branch]), '');
+  assert.equal(result.code, 'SOURCE_CHANGED_AFTER_SAVE');
+  assert.equal(result.localSaved, true);
+  assert.equal(result.pushed, false);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM submissions').get().n, 0);
+});
+
+test('submission sends only the saved commit if the branch moves inside the push window', async (t) => {
+  const f = await fixture(t);
+  writeFileSync(path.join(f.spacePath, 'feature.txt'), 'submit\n');
+  const result = await submitDevelopmentSpace(f.db, {
+    commandId: 'late-drift', sessionId: f.sessionId, expectedRevision: 2, summary: '精确送审',
+  }, {
+    pushSubmissionBranch: (cwd, args) => {
+      git(cwd, ['commit', '--allow-empty', '-m', 'later work']);
+      return pushSubmissionBranch(cwd, args);
+    },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(git(f.remotePath, ['rev-parse', `refs/heads/${f.branch}`]), result.sourceCommit);
+  assert.notEqual(git(f.spacePath, ['rev-parse', 'HEAD']), result.sourceCommit);
 });
 
 test('commit-side crash is recovered from deterministic trailer without a duplicate commit', async (t) => {

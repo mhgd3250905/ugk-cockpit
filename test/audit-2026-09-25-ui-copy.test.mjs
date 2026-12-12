@@ -7,6 +7,11 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const mainJsx = readFileSync(path.join(repoRoot, 'web', 'src', 'main.jsx'), 'utf8');
 
+test('the dispatch dialog discloses the directory and the one-time code', () => {
+  assert.match(mainJsx, /消息包含项目目录和一次性接手码/);
+  assert.doesNotMatch(mainJsx, /消息中不包含本地物理路径/);
+});
+
 // Settling a stranded lifecycle fence marks the development space `attention`
 // (the Git effect happened, its business outcome did not). AGENTS.md requires
 // every abnormal state to answer what happened and what to do next, so the space

@@ -143,30 +143,22 @@
 
 以下顺序以初次讨论时显示的三张独立 ImageGen 结果为准。用户选择第 2 张的简约风格，并在后续明确收紧为顶部与工作信息弹窗；完整初稿结构没有实施。图中的示例文案、记录日期和图标近似不能作为真实操作结果，实现使用本地官方资产及服务真实记录。
 
+三份草案保存在原机 Codex 用户目录下的 `generated_images/01a0ec1f-fd65-7383-887e-ab9a2ac3e200/`，未随仓库分发。
+
 | 显示顺序 | 生成源文件 |
 | --- | --- |
-| 1 | `C:/Users/29485/.codex/generated_images/01a0ec1f-fd65-7383-887e-ab9a2ac3e200/exec-7b95fb78-43d1-4319-ae9e-766cf9a50044.png` |
-| 2 | `C:/Users/29485/.codex/generated_images/01a0ec1f-fd65-7383-887e-ab9a2ac3e200/exec-6f8d1507-7b51-42ce-bc7f-507ae3da6f9e.png` |
-| 3 | `C:/Users/29485/.codex/generated_images/01a0ec1f-fd65-7383-887e-ab9a2ac3e200/exec-9118b92d-bcab-4181-9294-0917c95cb319.png` |
+| 1 | `exec-7b95fb78-43d1-4319-ae9e-766cf9a50044.png` |
+| 2 | `exec-6f8d1507-7b51-42ce-bc7f-507ae3da6f9e.png` |
+| 3 | `exec-9118b92d-bcab-4181-9294-0917c95cb319.png` |
 
 ## 实施前实际页面审视截图
 
-### 默认工作线首屏
+以下是 2026-10-01 原机留档的文件索引。截图位于当时工作目录的 `.data/design/2026-10-01-detail-planning/`，不随 Git 分发。新环境请依据上方验收项重新取证，避免将这些旧界面当作当前版本的实测结果。
 
-![默认详情首屏](E:/AII/ugk-cockpit/.data/design/2026-10-01-detail-planning/01-detail-timeline.jpg)
-
-### 归档与移除入口
-
-![更多操作](E:/AII/ugk-cockpit/.data/design/2026-10-01-detail-planning/02-more-actions.jpg)
-
-### 会话管理藏在信息弹窗下部
-
-![工作信息弹窗](E:/AII/ugk-cockpit/.data/design/2026-10-01-detail-planning/03-session-in-info-dialog.jpg)
-
-### 工作说明的待处理入口
-
-![工作说明收件箱](E:/AII/ugk-cockpit/.data/design/2026-10-01-detail-planning/04-work-notes.jpg)
-
-### 开发空间与管理操作
-
-![开发空间](E:/AII/ugk-cockpit/.data/design/2026-10-01-detail-planning/05-workspaces.jpg)
+| 当时的界面 | 存档文件 |
+| --- | --- |
+| 默认工作线首屏 | `01-detail-timeline.jpg` |
+| 归档与移除入口 | `02-more-actions.jpg` |
+| 信息弹窗下部的会话管理 | `03-session-in-info-dialog.jpg` |
+| 工作说明的待处理入口 | `04-work-notes.jpg` |
+| 开发空间与管理操作 | `05-workspaces.jpg` |

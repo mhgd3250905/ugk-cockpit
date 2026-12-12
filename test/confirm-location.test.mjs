@@ -23,6 +23,7 @@ import {
 import { statIdentityPair } from '../src/core/identity-migration.mjs';
 import { observeDeliverySource } from '../src/core/delivery-sources.mjs';
 import { FolderGrantStore } from '../src/core/folder-grants.mjs';
+import { createAssignment, readDispatchContext } from '../src/core/assignments.mjs';
 import { startWriteRun, finishRun } from '../src/core/runs.mjs';
 import { createCockpitHttpServer } from '../src/service/http-server.mjs';
 import { hostileDriverBody } from '../scripts/test-support/hostile-driver.mjs';
@@ -650,6 +651,58 @@ test('confirm-location drives ordinary folder projects end to end (R5)', async (
   const row = dashboard.projects.find((project) => project.id === registered.projectId);
   assert.equal(row.status, 'ready');
   assert.equal(row.statusReason, 'folder_ready');
+});
+
+test('reconfirming a changed folder can retire only the exact unaccepted invitations the owner saw', async (t) => {
+  const cleanup = [];
+  t.after(runCleanupLifo(cleanup));
+  const folder = path.join(realTemp(cleanup, 'ugk-rebind-pending-'), 'notes');
+  mkdirSync(folder);
+  const http = await httpHarness(t, cleanup, realpathSync(folder));
+  const select = async () => (await (await http.post('/api/v1/folders/select', {})).json()).grantId;
+  const { projectId } = await (await http.post('/api/v1/projects', {
+    commandId: 'register', grantId: await select(), name: 'Folder',
+  })).json();
+  const route = `/api/v1/projects/${projectId}/confirm-location`;
+  const invite = (id) => http.withDb((db) => {
+    const invitation = createAssignment(db, {
+      projectId, commandId: id, taskId: id, agentId: 'Codex', scope: { mode: 'adopt' },
+    });
+    assert.equal(invitation.ok, true);
+    return invitation.dispatchCode;
+  });
+  const inspect = (dispatchCode) => http.withDb((db) => readDispatchContext(db, { dispatchCode }));
+  const first = invite('first');
+  const same = await http.post(route, { commandId: 'same', grantId: await select() });
+  assert.equal((await same.json()).code, 'PROJECT_LOCATION_CONFIRMATION_BUSY');
+  http.withDb((db) => db.prepare('UPDATE worktrees SET identity_fingerprint = ?').run('old'));
+  const initial = { commandId: 'before', grantId: await select() };
+  const before = await (await http.post(route, initial)).json();
+  assert.equal(before.code, 'PROJECT_LOCATION_PENDING_INVITATIONS');
+  assert.equal(before.pendingCount, 1);
+  assert.match(before.pendingDigest, /^[a-f0-9]{64}$/);
+  assert.equal(inspect(first).ok, true);
+  assert.equal((await (await http.post(route, initial)).json()).pendingDigest, before.pendingDigest);
+  const second = invite('second');
+  const stale = await (await http.post(route, {
+    commandId: 'stale', grantId: await select(), cancelPendingDigest: before.pendingDigest,
+  })).json();
+  assert.equal(stale.code, 'PROJECT_LOCATION_PENDING_INVITATIONS');
+  assert.notEqual(stale.pendingDigest, before.pendingDigest);
+  assert.equal(stale.pendingCount, 2);
+  assert.equal(inspect(second).ok, true);
+  assert.equal(inspect(first).ok, true);
+  const confirm = { commandId: 'confirm', grantId: await select(), cancelPendingDigest: stale.pendingDigest };
+  const done = await (await http.post(route, confirm)).json();
+  assert.equal(done.ok, true, JSON.stringify(done));
+  assert.equal(done.cancelledInvitations, 2);
+  assert.equal(inspect(first).code, 'DISPATCH_GRANT_REVOKED');
+  assert.equal(inspect(second).code, 'DISPATCH_GRANT_REVOKED');
+  const fresh = invite('fresh');
+  assert.deepEqual(await (await http.post(route, confirm)).json(), done);
+  const changedReplay = await http.post(route, { ...confirm, cancelPendingDigest: before.pendingDigest });
+  assert.equal((await changedReplay.json()).code, 'COMMAND_CONFLICT');
+  assert.equal(inspect(fresh).ok, true);
 });
 
 test('terminal commands replay after the grant TTL expired; grants can be released (R6)', async (t) => {

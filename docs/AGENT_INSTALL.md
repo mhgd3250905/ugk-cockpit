@@ -8,7 +8,7 @@
 
 1. 在用户的软件目录取得本仓库。新安装可使用 `git clone https://github.com/mhgd3250905/ugk-cockpit.git`；已有目录先核对来源和状态，不能覆盖、清理或重置已有修改，也不要为了安装自动拉取合并。不要把用户的业务项目当成 Cockpit 程序目录。
 2. 检查 Node.js（要求 Node.js 24，最低 24.15.0，即 `>=24.15.0 <25`）、Git 和当前宿主。Codex 需要支持 `codex plugin` 的 CLI；ZCode 使用其安装包自带的 CLI 与原生插件接口。缺少依赖时由 Agent 使用当前环境允许的官方安装方式准备；需要系统权限时说明具体缺失项。不得声称下载仓库即安装完成，也不能把 Codex 的配置格式套用到 ZCode。
-3. 在 Cockpit 程序目录执行当前宿主的命令：Codex 使用 `npm run setup:codex`，ZCode 使用 `npm run setup:zcode`。安装器准备网页、启动或复用服务、核对数据库中的项目及网页详情，再通过宿主原生接口安装包含全部技能和 MCP 配置的插件。桥接进程由宿主启动，不要另起一个终端里的 stdio 进程作为“连接成功”的证明。
+3. 在 Cockpit 程序目录执行当前宿主的命令：Codex 使用 `npm run setup:codex`，ZCode 使用 `npm run setup:zcode`。安装器启动或复用服务，核对数据库文件身份、可见项目列表和逐项详情，再通过宿主原生接口安装包含全部技能和 MCP 配置的插件。桥接进程由宿主启动，不要另起一个终端里的 stdio 进程作为“连接成功”的证明。
 4. 按安装结果处理当前宿主连接。发现并真实调用 `ugk_work_context({})`；若宿主尚未加载插件，重连或开启新聊天后完成这一项。响应没有工作会话不代表安装失败，不能为验收而 init。若用户提供接力码，直接遵循 `cockpit-relay` 恢复，不先用 context 阻挡。
 5. 加载统一入口 `cockpit` Skill，告诉用户“现在可以让我打开工作台，或介绍如何开始”。工作台左侧“使用指南”介绍全部九个技能的场景和可复制说法，包括手动检查更新与独立 PR 审核；用户也可直接问“各个技能怎么用”或“接力和结束有什么区别”。只给当前所需的下一步，教程咨询不执行示例中的业务动作。
 
@@ -40,11 +40,13 @@ npm run setup:codex -- --start-only
 npm run setup:zcode -- --start-only
 ```
 
-以上命令在 Windows PowerShell 与 macOS/Linux 终端中相同。这句只描述命令写法，不改变上面的支持范围：自动安装入口目前按 Windows 与 macOS 验收，Linux 上安装器可执行但添加项目所需的原生文件夹选择器尚未实现（见 [README](../README.md) 的当前版本限制说明），因此不要在 Linux 上把安装成功转述为可用。
+这些命令在 Windows PowerShell 与 macOS/Linux 终端中相同。自动安装入口按 Windows 与 macOS 验收。Linux 上安装器可执行，原生文件夹和图片选择器尚未实现，无法添加项目或选择本地头像。
+
+**复用运行中的服务时，安装器不会重新构建网页。** 从停止状态启动时，完整的 Codex 安装会构建网页。ZCode 和两种宿主的 `--start-only` 入口仅在 `dist/web/index.html` 不存在时构建。更新源码后若界面仍旧，先核对实际提供网页的程序目录与构建产物。仅凭 `/health` 返回的版本号无法判断浏览器加载了哪次构建。升级步骤见[版本与更新管理](VERSIONING.md)。
 
 安装器的 `host_verification_pending` 表示程序、插件和本机服务已准备好，当前聊天的实际工具调用仍需验证。不要把它转述为全部可用。最后向用户分别确认网页可用和聊天工具可用；尚缺的一步明确说明。
 
-Codex 和 ZCode 的安装及 `--start-only` 结果提供 `dataDirectory`，表示服务实际使用的数据目录。Windows 默认位置为 `%LOCALAPPDATA%\UGK Cockpit`，macOS 为 `~/Library/Application Support/UGK Cockpit`，Linux 为 `$XDG_DATA_HOME/UGK Cockpit`（未设置时为 `~/.local/share/UGK Cockpit`）；也可以用 `--data-directory` 或既存的 service-directory 记录指定其他目录，以返回路径为准。程序目录、插件目录与数据目录用途不同。
+Codex 和 ZCode 的安装及 `--start-only` 结果提供 `dataDirectory`，表示安装器选用并核对的数据目录。Windows 默认位置为 `%LOCALAPPDATA%\UGK Cockpit`，macOS 为 `~/Library/Application Support/UGK Cockpit`，Linux 为 `$XDG_DATA_HOME/UGK Cockpit`（未设置时为 `~/.local/share/UGK Cockpit`）；程序目录已有 `.data/service-directory.txt` 时，安装器优先使用其中的绝对路径。`--data-directory` 是直接运行 `node src/main.mjs` 时使用的参数，`setup:codex` 和 `setup:zcode` 不接受它。升级前核对原数据目录，目录不符时按[本机服务恢复](LOCAL_SERVICE_RECOVERY.md)排查。
 
 macOS 补充：ZCode 安装器会自动定位 `/Applications/ZCode.app`（或 `~/Applications/ZCode.app`）内的 CLI，定位失败时按提示设置 `ZCODE_CLI_PATH`；系统文件夹选择器使用 macOS 原生对话框，首次弹窗可能需要允许终端/宿主控制“系统事件”或出现在前台。
 

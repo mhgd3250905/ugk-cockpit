@@ -240,15 +240,21 @@ export function cancelClosedWorkLineInvitations(db, projectId, worktreeId) {
   const closed = db.prepare("SELECT 1 FROM work_line_states WHERE project_id = ? AND worktree_id = ? AND status = 'closed'")
     .get(projectId, worktreeId);
   if (!closed) return;
+  cancelPendingInvitations(db, projectId, worktreeId);
+}
+
+// Called only inside a transaction after a confirmed closure or a matching
+// invitation snapshot during location recovery.
+export function cancelPendingInvitations(db, projectId, worktreeId) {
   const timestamp = now();
   db.prepare(`UPDATE dispatch_grants SET state = 'revoked', revoked_at = ?
     WHERE state = 'active' AND assignment_id IN (
       SELECT id FROM assignments WHERE project_id = ? AND worktree_id = ?
       AND status = 'pending' AND session_id IS NULL
     )`).run(timestamp, projectId, worktreeId);
-  db.prepare(`UPDATE assignments SET status = 'cancelled', revision = revision + 1, updated_at = ?
+  return db.prepare(`UPDATE assignments SET status = 'cancelled', revision = revision + 1, updated_at = ?
     WHERE project_id = ? AND worktree_id = ? AND status = 'pending' AND session_id IS NULL`)
-    .run(timestamp, projectId, worktreeId);
+    .run(timestamp, projectId, worktreeId).changes;
 }
 
 function readProject(db, projectId) {
