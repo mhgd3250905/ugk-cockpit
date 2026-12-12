@@ -4,7 +4,7 @@
 
 根目录 `VERSION` 是 Cockpit 开发与发布版本的唯一事实源。`package.json`、`package-lock.json` 和 `src/version.mjs` 必须与它一致；`test/phase0/version.test.mjs` 会检查版本元数据及当前产品文档。Codex/ZCode 插件构建器从 `VERSION` 写入实际插件清单并附加宿主与内容摘要，`packaging/ugk-cockpit` 中的 `0.1.0` 只是清单模板值，不应单独手改。
 
-README 的“当前开发版本”描述当前代码候选，阶段记录保存对应范围与验证证据。已发布版本以 GitHub Release/tag 为准；README 中较早版本的记录是历史，不能据此判断最新已发布版本。
+[README](../README.md) 的“当前开发版本”描述本地代码，[阶段记录](PHASE1_VERTICAL_SLICE.md)保存范围和验证证据。判断是否已发布要核对 GitHub Release 和对应标签。判断本机是否已切换要查 `/health` 并验证已有项目列表与详情。宿主插件需单独核对加载版本与实际调用结果。合入主线只证明源码已合并。
 
 ## 准备版本与发布
 

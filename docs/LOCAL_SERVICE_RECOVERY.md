@@ -1,5 +1,121 @@
 # 本机服务数据一致性与故障恢复
 
+## 先确认运行环境
+
+1. 从程序目录的 `.data/service-directory.txt` 或安装器的 `dataDirectory` 回执核对实际目录。自定义目录与系统默认目录可能不同，保留原值。
+2. 打开 [本机服务状态](http://127.0.0.1:41737/health)，查看版本。核对项目列表和每项详情后，再判断原数据是否可用。如果服务无法响应，先核对程序位置、监听进程与锁，避免重复启动。
+3. 已升级源码且准备好前端依赖时，Windows 可运行 `launch-cockpit.cmd`。默认先构建网页，核对旧服务身份后再切换并执行项目验收。刷新浏览器。完整插件安装、重连与聊天验证是另外的步骤，见[安装说明](AGENT_INSTALL.md)。
+4. 如果仅有位置身份警告，先查清是哪份工作副本暂时无法核对。目录重新可见时可在后续开库时重试。如果同一路径确实换了目录或仓库，按[会话与位置恢复](CONVERSATION_DURABILITY.md)重新确认。不要根据旧记录删除项目、工作副本、授权或会话。
+
+## 最近一次本机核验
+
+**2026-12-12 13:35（北京时间）**　在源码为 `d5322fb42abc88dbbca12e44223f92654ad921b5` 的程序目录核对。服务的 `/health` 返回 `ok`、`0.1.0-alpha.69`。对已保存的原数据目录执行下列核验，退出码 0，16 个可见项目及其详情均匹配。另有 **4 条位置身份待核对**，保留原记录，未执行清理或重绑。警告数不能用来推算缺失的项目数量。
+
+```powershell
+# 在已保存自定义数据目录的 Windows 程序目录中运行
+$dataDirectory = (Get-Content -LiteralPath .data/service-directory.txt -Raw -Encoding utf8 -ErrorAction Stop).Trim()
+if (-not [IO.Path]::IsPathRooted($dataDirectory)) { throw '请先核实本机数据目录' }
+node scripts/verify-service-data.mjs "$dataDirectory" http://127.0.0.1:41737/
+```
+
+记录仅说明该时点的服务返回值和项目核验结果。网页资源、已安装的宿主插件、其他机器及具体运行提交需分别核对。当前版本重新查看 `/health`，不要沿用下方历史记录中的进程号、项目数和目录。
+
+## 启动与维护要求
+
+自 alpha.69 起，`scripts/verify-service-data.mjs` 同时核对 `cockpit.db` 和所在目录。服务在开库时记录两者的设备号、文件编号和创建时间的联合摘要，不持久化。只有携带 `x-ugk-verify-database: 1` 的已认证浏览器会话请求 `/api/v1/dashboard` 时，才会在响应头 `x-ugk-database-identity` 返回摘要。服务不在该响应头中提供文件路径。
+
+脚本先比较服务返回的摘要与所选位置的摘要，确认一致后才用 SQLite 只读打开数据库，核对详情后再检查一次。即使两个目录中的 `cockpit.db` 是同一文件的硬链接，也可能各自使用独立的 `-wal`、`-shm` 文件。核对脚本会在开库前拒绝错误目录，避免在那里生成另一组配套文件。
+
+即使两份数据库中的项目编号相同，文件身份不同也会拒绝验收。旧服务缺少身份响应头时，先核对实际启动目录、服务版本和所用数据目录，再按[版本与更新管理](VERSIONING.md)切换到匹配版本。核对失败不会替换数据库、重启服务或重建项目。
+
+1. 服务返回 HTTP 200 或 `/health` 正常，只证明服务可响应。复用、启动或重启后，核对磁盘中未归档、未移除的项目 ID 与 `/api/v1/dashboard` 的可见项目集合，拒绝重复项目 ID，并逐项确认详情返回的项目 ID 与请求一致。人工验收同时查看项目历史。归档和移除的记录另行核对。已有可见项目的实例突然返回空列表时，不得报告启动验收成功。
+2. 不得在服务运行时替换、恢复或同步覆盖实际所选数据目录中的数据库及其配套文件。默认目录为 Windows 的 `%LOCALAPPDATA%\UGK Cockpit`、macOS 的 `~/Library/Application Support/UGK Cockpit`、Linux 的 `$XDG_DATA_HOME/UGK Cockpit`（未设置时为 `~/.local/share/UGK Cockpit`）；本机保存的 `.data/service` 等自定义目录同样受保护。需要恢复或迁移数据时，先核实并停止占用服务，确认进程退出，再按 SQLite 一致性恢复流程处理。不要把运行中的目录当普通文件夹直接覆盖。
+3. 备份使用 SQLite backup API（可复用 `src/core/backup.mjs` 的 `createConsistentBackup`），并验证备份可读；不要只复制 `cockpit.db` 而遗漏 WAL 中的已提交数据。
+4. 不随意删除 `cockpit.db-wal`、`cockpit.db-shm`、`service.lock`，不以重新 init、重新添加项目或重置数据作为空列表的修复手段。
+5. 不凭端口号批量杀进程。优先使用已有启动器；若监听进程与锁记录不一致，先检查进程命令行、文件句柄及接口身份。只有证明属于本项目服务后才可停止；证据不足时保留现场。
+
+## 空列表排查顺序
+
+1. 查看页面错误和列表接口响应，区分请求失败与成功返回空数组。
+2. 核对服务使用的数据目录；只读查询其中的项目记录，并进行 SQLite 完整性检查。诊断输出不得包含 API token。
+3. 若磁盘查询与服务接口不一致，核对监听 PID、锁 PID，以及服务已打开文件和当前路径的文件 ID。路径字符串相同不代表实际文件相同。
+4. 对确认的旧文件句柄问题，先创建并验证一致性备份，再停止准确识别的旧服务，重新启动。若启动失败，先查看本次错误日志，不循环清锁或重置数据。
+5. 刷新浏览器以更新服务重启后的会话凭据，验证项目列表、详情和历史记录。MCP 需要另行只读检查；若返回未绑定，遵循原有会话确认流程，不重新 init。
+
+文件身份仅在启动和执行核对脚本时检查。服务运行期间没有持续监视文件替换，身份检查也不能检测同一文件内容被原地改写。仍须遵守一致性备份和停止服务后再恢复的要求。
+
+后续发现的 ZCode MCP 认证故障及同路径不同凭据文件证据，见 [MCP 认证恢复记录](MCP_AUTH_RECOVERY.md)。认证恢复应在原聊天验收，不能仅以独立进程调用成功为准。
+
+## 卡住的工作副本操作（生命周期围栏）：只读识别与用户确认解除
+
+适用于：项目的「交给 AI / 继续工作 / 开发空间复用或移除」持续返回 `WORKSPACE_LIFECYCLE_IN_PROGRESS` 或 `REPOSITORY_LOCKED`，而工作台上没有任何进行中的提示。围栏由三层耐久事实构成：预约行（按仓库标识、**没有 TTL**）、非终态的命令流水行、以及 persistent 仓库锁（过期时间被写成公元 9999 年，只有原持有命令能续或释放）。它不会自己消失；alpha.53 之前没有任何产品内出路，alpha.54 起提供用户确认的解除。
+
+只读识别（不写库，服务运行中也可执行；`<db>` 换成实际数据目录下的 `cockpit.db`）：
+
+```sql
+SELECT repository_identity, command_id, operation, state, started_at, updated_at,
+       last_error_code, owner_pid, owner_started_at
+FROM workspace_lifecycle_reservations;
+
+SELECT id, holder, operation, datetime(expires_at / 1000, 'unixepoch') AS expires_at_utc
+FROM repository_locks;
+
+SELECT id, kind, state, created_at, updated_at
+FROM commands
+WHERE kind IN ('workspace.reuse', 'workspace.remove')
+  AND state IN ('received', 'observing', 'uncertain');
+```
+
+`GET /api/v1/projects/:id/workspace-lifecycle` 返回同一仓库的围栏摘要，`canAbandon` 表示执行者是否已可被证明地消失（进程代际不在、或已交还执行令牌）。
+
+解除（**必须由用户在工作台页面发起并明确确认**；Agent 连接与 bearer 凭据一律拒绝。不改动任何代码、不删除工作副本、不回滚分支）：在已登录的工作台标签页开发者工具中执行，`<项目 id>` 与 `<被卡住的 command_id>` 取自上面的查询：
+
+```js
+fetch('/api/v1/projects/<项目 id>/workspace-lifecycle', {
+  method: 'POST',
+  credentials: 'same-origin',
+  headers: {
+    'content-type': 'application/json',
+    'x-ugk-client-id': localStorage.getItem('ugk-cockpit-client-id'),
+  },
+  body: JSON.stringify({
+    commandId: 'abandon-' + crypto.randomUUID().replaceAll('-', '').slice(0, 24),
+    blockedCommandId: '<被卡住的 command_id>',
+    userConfirmed: true,
+  }),
+}).then((response) => response.json()).then(console.log);
+```
+
+一次调用在一个事务里同时结算流水行、删除预约行（并把该工作副本标记为生命周期已完成——仅在有预约行时；该标记让操作之前采集的旧观察不再被当作基线）（若围栏只由流水行构成——同一仓库有两条以上未结算命令时平台刻意不建预约行——则按点名的命令逐条结算，响应里的 `remainingPendingCommandIds` 给出还需要确认的其余命令）、按 holder + lock_id 释放该命令持有的仓库锁、把该工作副本标记为生命周期已完成（使此前的观察不再被当作基线），并把对应开发空间置为 `attention`。同一 `commandId` 重放返回原回执。若执行者仍可能在跑，或该工作副本还有写租约 / 活动会话，则返回拒绝且零改动——此时应让原会话正常结束或经工作台转交，不要强行解除。解除后请按 `GET /api/v1/projects/:id/workspace-lifecycle` 复查 `fence === null`，并核对 `development_spaces.status/revision` 已变为 `attention`/新值。工作台按钮尚未提供，与 alpha.41 的 `release-lease` 一样是「路由先行、按钮后补」，后续版本补入口。
+
+## 遗留的「半开工作会话」（work/begin 修复之前产生）
+
+修复前 `POST /api/v1/mcp/work/begin` 先建 Run 并取写锁，之后才比对工作指派 revision；代理填入过期的 `expectedRevision` 时，请求以 `ASSIGNMENT_REVISION_CONFLICT` 失败，但写锁与 active Run 已经落库，工作指派仍停在 `accepted`。修复后不再产生新的这类记录，但**已在正式库中留下的行不会自动消失**，需要显式收束。
+
+识别（只读，不修改任何数据）。该半状态的定义很窄：写锁被一个 active Run 持有，而这份**待命中（standby）**的工作指派仍停在 `accepted`——即从未被提升为 `active`。
+
+```sql
+SELECT l.worktree_id, l.run_id, a.status, a.revision
+FROM write_leases l
+JOIN runs r ON r.id = l.run_id AND r.lifecycle = 'active'
+JOIN assignments a ON a.session_id = r.id
+WHERE a.status = 'accepted'
+  AND json_extract(a.scope_json, '$.mode') = 'standby';
+```
+
+`scope_json.mode` 这一条不能省：`task` 派发（`scope_json.mode` 为 `write`）在接入时就取锁并写入 Run，但要等第一次 progress 才离开 `accepted`，那是完全正常的进行中会话；少了这个条件就会把正在干活的代理误判成故障。也不要写成「状态不属于那几个正常值」，那会连 `cancelled`、`failed` 一起匹配上。上面这条查询在四类现场都验证过：健康 task 会话 0 行、已接入但从未开始的 standby 会话 0 行、成功开始的 standby 会话 0 行、被本缺陷卡住的会话 1 行。返回的每一行都是需要处理的记录；一条也没有，就说明没有被本缺陷卡住的记录。注意 `write` 会话在接入后、第一次 progress 前失联会留下相同形态，但不在这条查询的范围内，需要另按通用结束流程判断。
+
+处理：让该会话本身显式结束，这是唯一受支持的出口——`ugk_work_finish`（或 `work/handoff`）带 `outcome: 'abandoned'` 和数据库里 `runs.revision` 一致的 `expectedRevision`。这会正常释放写锁，并留下一条可追溯的结束记录；不要用清理数据库行、重新接入或新建会话来代替。
+
+不要用 `runs/release-lease`：工作指派仍存在时它会以 `RUN_LEASE_MANAGED_SESSION` 拒绝，这是设计如此。同一个 `clientRequestId` 改值重试会以 `COMMAND_CONFLICT` 拒绝（幂等键已冻结原始意图），换新 `clientRequestId` 则以 `WRITE_LEASE_CONFLICT` 拒绝且报出的正是该会话自己的 id——看到这两种返回时按上面的显式结束处理，不要继续重试。
+
+## 历史部署与故障记录
+
+以下条目保留当时的版本、备份和排障证据。请勿将历史命令中的本机路径或 PID 直接用于当前环境。
+
+<details>
+<summary>2026 年 9 月至 10 月的现场记录（按原日期保留）</summary>
+
 ## alpha.67 本机更新与数据核对（2026-10-03）
 
 开放 PR 提醒和回归整理的本机候选通过完整门禁：141 个文件、921 项 / 914 通过 / 7 项平台跳过 / 0 失败，退出码 0，23.21 分钟；包括 Phase 0，没有重复运行独立入口。网页正式构建 2615 模块通过，保留原有大 chunk 提示。具体候选指纹、裁撤映射及验证边界见[测试整理记录](TEST_SUITE_CLEANUP.md)和[阶段记录](PHASE1_VERTICAL_SLICE.md)。
@@ -60,48 +176,6 @@ PR #23（第 28 轮审计修复：属性来源读取边界、对象目录解析�
 
 PR #20（第 27 轮审计修复：生命周期围栏的用户确认出路、stdio U+2028/U+2029 分帧、`work/finish` 与 `work/handoff` 字段白名单、代码位置重绑后的 id 解析、工作说明归属不再猜最新绑定、`conversation-control` 读路径限浏览器、未处理 Promise 拒绝走正常关停、Windows 启动器的 `!` 与 `--port`、构建不再清空在线资源）经复审后合并为 no-ff merge `542f82b`（复审：隔离 worktree 全量 684 项 0 失败 + phase0 97/97 真实退出码；pristine main 基线红实测 12 红 1 绿；stdio carry 与 finish 白名单两处外科手术级自证抽样各自只让自己那条用例转红；远端门禁在两个既有偶发夹具后转绿）。用户授权一条龙部署。部署前以 VACUUM INTO 创建快照 `.data/service/backups/before-alpha54-deploy-2026-09-25T15-35-03.631Z.db`（schema 30、integrity ok、11 条项目记录）。启动器（PowerShell `-File` 直调，`-TimeoutSeconds 180 -NoPause`）构建网页、核验并停止旧 PID 35288（alpha.53），隐藏启动 PID 11780；外壳本次正常退出，无输出管道滞留。`/health` 确认 `0.1.0-alpha.54`；schema 保持 30（本轮无迁移）、integrity ok、外键 0；`verify-service-data` 核对 10 个可见项目及全部详情通过。未重新 init、未覆盖数据库。身份重绑修复为读取路径按位置解析到既有 durable 行，此前会抛 `FOREIGN KEY constraint failed` 或对正确身份回 `WORKTREE_IDENTITY_CHANGED` 的已重绑目录自此直接恢复可用，无需重新添加项目。宿主插件与全局 MCP 登记不受影响。
 
-## 卡住的工作副本操作（生命周期围栏）：只读识别与用户确认解除
-
-适用于：项目的「交给 AI / 继续工作 / 开发空间复用或移除」持续返回 `WORKSPACE_LIFECYCLE_IN_PROGRESS` 或 `REPOSITORY_LOCKED`，而工作台上没有任何进行中的提示。围栏由三层耐久事实构成：预约行（按仓库标识、**没有 TTL**）、非终态的命令流水行、以及 persistent 仓库锁（过期时间被写成公元 9999 年，只有原持有命令能续或释放）。它不会自己消失；alpha.53 之前没有任何产品内出路，alpha.54 起提供用户确认的解除。
-
-只读识别（不写库，服务运行中也可执行；`<db>` 换成实际数据目录下的 `cockpit.db`）：
-
-```sql
-SELECT repository_identity, command_id, operation, state, started_at, updated_at,
-       last_error_code, owner_pid, owner_started_at
-FROM workspace_lifecycle_reservations;
-
-SELECT id, holder, operation, datetime(expires_at / 1000, 'unixepoch') AS expires_at_utc
-FROM repository_locks;
-
-SELECT id, kind, state, created_at, updated_at
-FROM commands
-WHERE kind IN ('workspace.reuse', 'workspace.remove')
-  AND state IN ('received', 'observing', 'uncertain');
-```
-
-`GET /api/v1/projects/:id/workspace-lifecycle` 返回同一仓库的围栏摘要，`canAbandon` 表示执行者是否已可被证明地消失（进程代际不在、或已交还执行令牌）。
-
-解除（**必须由用户在工作台页面发起并明确确认**；Agent 连接与 bearer 凭据一律拒绝。不改动任何代码、不删除工作副本、不回滚分支）：在已登录的工作台标签页开发者工具中执行，`<项目 id>` 与 `<被卡住的 command_id>` 取自上面的查询：
-
-```js
-fetch('/api/v1/projects/<项目 id>/workspace-lifecycle', {
-  method: 'POST',
-  credentials: 'same-origin',
-  headers: {
-    'content-type': 'application/json',
-    'x-ugk-client-id': localStorage.getItem('ugk-cockpit-client-id'),
-  },
-  body: JSON.stringify({
-    commandId: 'abandon-' + crypto.randomUUID().replaceAll('-', '').slice(0, 24),
-    blockedCommandId: '<被卡住的 command_id>',
-    userConfirmed: true,
-  }),
-}).then((response) => response.json()).then(console.log);
-```
-
-一次调用在一个事务里同时结算流水行、删除预约行（并把该工作副本标记为生命周期已完成——仅在有预约行时；该标记让操作之前采集的旧观察不再被当作基线）（若围栏只由流水行构成——同一仓库有两条以上未结算命令时平台刻意不建预约行——则按点名的命令逐条结算，响应里的 `remainingPendingCommandIds` 给出还需要确认的其余命令）、按 holder + lock_id 释放该命令持有的仓库锁、把该工作副本标记为生命周期已完成（使此前的观察不再被当作基线），并把对应开发空间置为 `attention`。同一 `commandId` 重放返回原回执。若执行者仍可能在跑，或该工作副本还有写租约 / 活动会话，则返回拒绝且零改动——此时应让原会话正常结束或经工作台转交，不要强行解除。解除后请按 `GET /api/v1/projects/:id/workspace-lifecycle` 复查 `fence === null`，并核对 `development_spaces.status/revision` 已变为 `attention`/新值。工作台按钮尚未提供，与 alpha.41 的 `release-lease` 一样是「路由先行、按钮后补」，后续版本补入口。
-
 ## alpha.53 部署验收（2026-09-24）
 
 PR #19（审计修复：Windows 凭据助手参数、`work/begin` 拒绝后半状态、合并指令并发单飞与锁复核）合并为 `9a0f750` 并收束 `022a9e1`（0.1.0-alpha.53）后，用户授权一条龙部署。重启前运行版本 alpha.52（PID 26788），10 个可见项目。先以 VACUUM INTO 创建部署前快照 `.data/service/backups/before-alpha53-deploy-2026-09-24T14-41-22-018Z.db`（schema 30、integrity ok、外键 0、10 条项目记录）。既有启动器构建网页、核验并停止旧 PID 26788，隐藏启动 PID 35288（14:41:49 UTC，`node src/main.mjs --data-directory E:\AII\ugk-cockpit\.data\service`）。/health 确认 `0.1.0-alpha.53`；schema 保持 30（本轮无迁移）、integrity ok、外键 0；`verify-service-data` 核对 10 个项目及全部详情通过。启动器外壳进程因输出管道阻塞滞留，验收会话终止外壳后复测服务健康（分离启动确认），未影响服务进程。未重新 init、未覆盖数据库。macOS 侧回归仍未在真机执行。
@@ -109,27 +183,6 @@ PR #19（审计修复：Windows 凭据助手参数、`work/begin` 拒绝后半�
 ## alpha.53 源码合并（2026-09-24，未部署）
 
 PR #19（审计修复：Windows 凭据助手参数、`work/begin` 拒绝后半状态、合并指令并发单飞与锁复核）经独立复审后合并为 `9a0f750`，开发版本 `0.1.0-alpha.53`。本轮完成源码合并与文档对齐：未动正式数据库，无 schema 迁移，宿主插件与全局登记无需变更。部署验收见上方小节。macOS 侧回归仍未在真机执行。
-
-## 遗留的「半开工作会话」（work/begin 修复之前产生）
-
-修复前 `POST /api/v1/mcp/work/begin` 先建 Run 并取写锁，之后才比对工作指派 revision；代理填入过期的 `expectedRevision` 时，请求以 `ASSIGNMENT_REVISION_CONFLICT` 失败，但写锁与 active Run 已经落库，工作指派仍停在 `accepted`。修复后不再产生新的这类记录，但**已在正式库中留下的行不会自动消失**，需要显式收束。
-
-识别（只读，不修改任何数据）。该半状态的定义很窄：写锁被一个 active Run 持有，而这份**待命中（standby）**的工作指派仍停在 `accepted`——即从未被提升为 `active`。
-
-```sql
-SELECT l.worktree_id, l.run_id, a.status, a.revision
-FROM write_leases l
-JOIN runs r ON r.id = l.run_id AND r.lifecycle = 'active'
-JOIN assignments a ON a.session_id = r.id
-WHERE a.status = 'accepted'
-  AND json_extract(a.scope_json, '$.mode') = 'standby';
-```
-
-`scope_json.mode` 这一条不能省：`task` 派发（`scope_json.mode` 为 `write`）在接入时就取锁并写入 Run，但要等第一次 progress 才离开 `accepted`，那是完全正常的进行中会话；少了这个条件就会把正在干活的代理误判成故障。也不要写成「状态不属于那几个正常值」，那会连 `cancelled`、`failed` 一起匹配上。上面这条查询在四类现场都验证过：健康 task 会话 0 行、已接入但从未开始的 standby 会话 0 行、成功开始的 standby 会话 0 行、被本缺陷卡住的会话 1 行。返回的每一行都是需要处理的记录；一条也没有，就说明没有被本缺陷卡住的记录。注意 `write` 会话在接入后、第一次 progress 前失联会留下相同形态，但不在这条查询的范围内，需要另按通用结束流程判断。
-
-处理：让该会话本身显式结束，这是唯一受支持的出口——`ugk_work_finish`（或 `work/handoff`）带 `outcome: 'abandoned'` 和数据库里 `runs.revision` 一致的 `expectedRevision`。这会正常释放写锁，并留下一条可追溯的结束记录；不要用清理数据库行、重新接入或新建会话来代替。
-
-不要用 `runs/release-lease`：工作指派仍存在时它会以 `RUN_LEASE_MANAGED_SESSION` 拒绝，这是设计如此。同一个 `clientRequestId` 改值重试会以 `COMMAND_CONFLICT` 拒绝（幂等键已冻结原始意图），换新 `clientRequestId` 则以 `WRITE_LEASE_CONFLICT` 拒绝且报出的正是该会话自己的 id——看到这两种返回时按上面的显式结束处理，不要继续重试。
 
 ## alpha.52 部署验收（2026-09-23）
 
@@ -256,33 +309,6 @@ Windows 启动器将自身信息写入独立的 `launcher-<时间戳>.log`，服
 
 恢复后接口返回全部 6 个项目；浏览器项目列表、项目详情及 ugk-cockpit 的 46 个历史节点正常显示。原会话仍为 active，revision 49。此次没有修改业务代码或重新 init。
 
-## 启动与维护要求
-
-自 alpha.69 起，`scripts/verify-service-data.mjs` 同时核对 `cockpit.db` 和所在目录。服务在开库时记录两者的设备号、文件编号和创建时间的联合摘要，不持久化。只有携带 `x-ugk-verify-database: 1` 的已认证浏览器会话请求 `/api/v1/dashboard` 时，才会在响应头 `x-ugk-database-identity` 返回摘要。服务不在该响应头中提供文件路径。
-
-脚本先比较服务返回的摘要与所选位置的摘要，确认一致后才用 SQLite 只读打开数据库，核对详情后再检查一次。即使两个目录中的 `cockpit.db` 是同一文件的硬链接，也可能各自使用独立的 `-wal`、`-shm` 文件。核对脚本会在开库前拒绝错误目录，避免在那里生成另一组配套文件。
-
-即使两份数据库中的项目编号相同，文件身份不同也会拒绝验收。旧服务缺少身份响应头时，先核对实际启动目录、服务版本和所用数据目录，再按[版本与更新管理](VERSIONING.md)切换到匹配版本。核对失败不会替换数据库、重启服务或重建项目。
-
-1. 服务返回 HTTP 200 或 `/health` 正常，只证明服务可响应。复用、启动或重启后，核对磁盘中未归档、未移除的项目 ID 与 `/api/v1/dashboard` 的可见项目集合，拒绝重复项目 ID，并逐项确认详情返回的项目 ID 与请求一致。人工验收同时查看项目历史。归档和移除的记录另行核对。已有可见项目的实例突然返回空列表时，不得报告启动验收成功。
-2. 不得在服务运行时替换、恢复或同步覆盖实际所选数据目录中的数据库及其配套文件。默认目录为 Windows 的 `%LOCALAPPDATA%\UGK Cockpit`、macOS 的 `~/Library/Application Support/UGK Cockpit`、Linux 的 `$XDG_DATA_HOME/UGK Cockpit`（未设置时为 `~/.local/share/UGK Cockpit`）；本机保存的 `.data/service` 等自定义目录同样受保护。需要恢复或迁移数据时，先核实并停止占用服务，确认进程退出，再按 SQLite 一致性恢复流程处理。不要把运行中的目录当普通文件夹直接覆盖。
-3. 备份使用 SQLite backup API（可复用 `src/core/backup.mjs` 的 `createConsistentBackup`），并验证备份可读；不要只复制 `cockpit.db` 而遗漏 WAL 中的已提交数据。
-4. 不随意删除 `cockpit.db-wal`、`cockpit.db-shm`、`service.lock`，不以重新 init、重新添加项目或重置数据作为空列表的修复手段。
-5. 不凭端口号批量杀进程。优先使用已有启动器；若监听进程与锁记录不一致，先检查进程命令行、文件句柄及接口身份。只有证明属于本项目服务后才可停止；证据不足时保留现场。
-
-## 空列表排查顺序
-
-1. 查看页面错误和列表接口响应，区分请求失败与成功返回空数组。
-2. 核对服务使用的数据目录；只读查询其中的项目记录，并进行 SQLite 完整性检查。诊断输出不得包含 API token。
-3. 若磁盘查询与服务接口不一致，核对监听 PID、锁 PID，以及服务已打开文件和当前路径的文件 ID。路径字符串相同不代表实际文件相同。
-4. 对确认的旧文件句柄问题，先创建并验证一致性备份，再停止准确识别的旧服务，重新启动。若启动失败，先查看本次错误日志，不循环清锁或重置数据。
-5. 刷新浏览器以更新服务重启后的会话凭据，验证项目列表、详情和历史记录。MCP 需要另行只读检查；若返回未绑定，遵循原有会话确认流程，不重新 init。
-
-文件身份仅在启动和执行核对脚本时检查。服务运行期间没有持续监视文件替换，身份检查也不能检测同一文件内容被原地改写。仍须遵守一致性备份和停止服务后再恢复的要求。
-
-后续发现的 ZCode MCP 认证故障及同路径不同凭据文件证据，见 [MCP 认证恢复记录](MCP_AUTH_RECOVERY.md)。认证恢复应在原聊天验收，不能仅以独立进程调用成功为准。
-
-
 ## alpha.36 升级验收（2026-09-05）
 
 新增 schema 22 前使用一致性备份，停止经启动器核验的旧服务后迁移。26 张既有业务表前后内容摘要完全一致，6 项目/17 运行/25 任务/124 进展/21 接力保留，完整性和外键检查通过。备份位于 `%LOCALAPPDATA%\UGK Cockpit\backups\cockpit-before-durable-bindings-2026-09-05T04-32-17-497Z.db`。
@@ -290,3 +316,5 @@ Windows 启动器将自身信息写入独立的 `launcher-<时间戳>.log`，服
 服务升级不等于宿主已经加载新版 MCP 代码。原 Codex bridge 停止后曾返回 `Transport closed`；随后原聊天重连成功，经用户明确确认建立 `durable` 绑定，再次空参数 context 查询保持 `bound`、active、revision 49。不能用独立脚本调用成功代替原聊天验收。支持稳定宿主元数据的新版 bridge 使用数据库绑定，首次历史关联与不支持宿主的边界见 [会话身份与中断恢复](CONVERSATION_DURABILITY.md)。
 
 12:47 最终迁移至 schema 23，先生成 `cockpit-schema-22-before-23-2026-09-05T04-47-06-404Z.db` 一致性备份；迁移前后 27 张既有表摘要完全一致，期间新增的进展也保留（125 条）。当前服务 PID 50588，项目列表与详情可读，完整性及外键检查通过。
+
+</details>
