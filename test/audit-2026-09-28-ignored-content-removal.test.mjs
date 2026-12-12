@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,7 @@ import { authorizeEmptyDirectory } from '../src/core/path-guard.mjs';
 import {
   createDevelopmentWorkspace,
   removeDevelopmentWorkspace,
+  reuseDevelopmentWorkspace,
 } from '../src/core/workspaces.mjs';
 import { probeGitWorktree, safeGitEnvironment, SAFE_GIT_PREFIX } from '../src/git/probe.mjs';
 import { createCockpitHttpServer } from '../src/service/http-server.mjs';
@@ -166,6 +167,62 @@ test('未跟踪文件仍然直接拒绝删除，确认被忽略内容也不能�
     'unsaved work must never be deleted on the strength of an ignored-content confirmation');
 });
 
+for (const flag of ['--skip-worktree', '--assume-unchanged']) {
+  test(`删除确认不能丢弃 ${flag} 隐藏的已跟踪文件改动`, async (t) => {
+    const f = await workspaceFixture(t, 'local-data/\n');
+    const file = path.join(f.spacePath, 'README.md');
+    await runGit(f.spacePath, ['update-index', flag, 'README.md']);
+    const local = '只在这份工作副本里保存的内容\n';
+    writeFileSync(file, local);
+    const flags = await runGit(f.spacePath, ['ls-files', '-v', 'README.md']);
+    assert.equal((await probeGitWorktree(f.spacePath)).after.hasChanges, false);
+
+    const request = {
+      commandId: 'remove-hidden-tracked', projectId: 'proj-1', spaceId: f.spaceId,
+      expectedRevision: f.space.revision, userConfirmedIgnoredRemoval: true,
+    };
+    const result = await removeDevelopmentWorkspace(f.db, request);
+    assert.equal(result.code, 'WORKSPACE_INDEX_FLAGS_UNSAFE', JSON.stringify(result));
+    assert.equal(result.outcome, 'confirmed_failure');
+    assert.deepEqual(await removeDevelopmentWorkspace(f.db, request), result);
+    assert.equal(readFileSync(file, 'utf8'), local);
+    assert.equal(await runGit(f.spacePath, ['ls-files', '-v', 'README.md']), flags);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM repository_locks').get().n, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM workspace_lifecycle_reservations').get().n, 0);
+  });
+}
+
+test('复用遇到同名忽略文件时保留本地内容，移开冲突文件后可复用', async (t) => {
+  const f = await workspaceFixture(t, 'local-data/\n');
+  const relative = 'local-data/only-copy.md';
+  const local = path.join(f.spacePath, relative);
+  const unrelated = path.join(f.spacePath, 'local-data', 'unrelated.txt');
+  mkdirSync(path.dirname(local));
+  writeFileSync(local, 'local only\n');
+  writeFileSync(unrelated, 'keep\n');
+  mkdirSync(path.join(f.repoDir, 'local-data'));
+  writeFileSync(path.join(f.repoDir, relative), 'from main\n');
+  await runGit(f.repoDir, ['add', '-f', relative]);
+  await runGit(f.repoDir, ['commit', '-m', 'Track a previously ignored file']);
+  const request = {
+    commandId: 'reuse-conflict', projectId: 'proj-1', spaceId: f.spaceId,
+    expectedRevision: f.space.revision, expectedBaseHead: await runGit(f.repoDir, ['rev-parse', 'HEAD']),
+  };
+  const result = await reuseDevelopmentWorkspace(f.db, request);
+  assert.equal(result.code, 'WORKSPACE_SWITCH_FAILED', JSON.stringify(result));
+  assert.equal(result.outcome, 'confirmed_failure');
+  assert.deepEqual(await reuseDevelopmentWorkspace(f.db, request), result);
+  assert.equal(await runGit(f.spacePath, ['branch', '--show-current']), f.space.branch);
+  assert.equal(await runGit(f.spacePath, ['rev-parse', 'HEAD']), f.space.baseCommit);
+  assert.equal(readFileSync(local, 'utf8'), 'local only\n');
+
+  renameSync(local, path.join(f.root, 'saved-copy.md'));
+  const retried = await reuseDevelopmentWorkspace(f.db, { ...request, commandId: 'reuse-clear' });
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(readFileSync(local, 'utf8').trim(), 'from main');
+  assert.equal(readFileSync(unrelated, 'utf8'), 'keep\n');
+});
+
 // The same decision has to survive the HTTP boundary: the workbench sends the
 // flag, an unknown key is still refused, and the refusal arrives with the
 // what-happened / is-my-code-safe / what-next triple AGENTS.md requires.
@@ -224,8 +281,22 @@ test('HTTP 边界：确认标记被接受，未确认的删除返回 409 与可�
     assert.ok(refusal.message && refusal.impact && refusal.required_action,
       JSON.stringify(refusal));
     assert.match(refusal.required_action, /重新发起/, JSON.stringify(refusal));
-  assert.equal(refusal.ignored_count, 1, JSON.stringify(refusal));
+    assert.equal(refusal.ignored_count, 1, JSON.stringify(refusal));
     assert.equal(existsSync(onlyCopy), true, 'the HTTP refusal must not have deleted anything');
+
+    // Even when deletion of ignored data was confirmed, a tracked path with
+    // unchecked contents must block removal. Leave the index as we found it.
+    await runGit(f.spacePath, ['update-index', '--skip-worktree', 'README.md']);
+    const hidden = await post({
+      commandId: 'cmd-http-hidden', expectedRevision: f.space.revision,
+      userConfirmedIgnoredRemoval: true,
+    });
+    assert.equal(hidden.status, 409, await hidden.clone().text());
+    const blocked = await hidden.json();
+    assert.equal(blocked.code, 'WORKSPACE_INDEX_FLAGS_UNSAFE');
+    assert.ok(blocked.message && blocked.impact && blocked.required_action);
+    assert.equal(existsSync(onlyCopy), true);
+    await runGit(f.spacePath, ['update-index', '--no-skip-worktree', 'README.md']);
 
     // A new command id carries the confirmation (the refusal is journaled under
     // the old one, so replaying it could never proceed).

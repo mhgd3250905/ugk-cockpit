@@ -8,7 +8,7 @@ UGK Cockpit 是一个本机优先的个人 AI 开发控制台。它帮助用户�
 
 > 帮我按照 docs/AGENT_INSTALL.md 安装 UGK Cockpit，包括全部技能、MCP 连接和本机服务。验证完成后，带我开始使用。
 
-已有本仓库的用户，也可以在程序目录执行对应命令（Windows 在 PowerShell、macOS 与 Linux 在终端中运行）。Linux 目前只覆盖服务与 MCP 安装路径：添加项目所需的原生文件夹选择器尚未实现（`FOLDER_PICKER_UNAVAILABLE`），而**添加项目只有选择器这一条入口**——`POST /api/v1/projects` 只接受选择器签发的一次性 `grantId`，代码里没有「手动指定目录」的入口或参数（2026-09-28 实测：`src/service/http-server.mjs` 的项目创建路由对 `grantId` 之外的键返回 `INVALID_REQUEST`，`src/platform/select-folder.mjs` 在非 win32/darwin 直接抛 `FOLDER_PICKER_UNAVAILABLE`）。因此 Linux 上可以运行服务与 MCP，但暂时无法添加项目；需要项目登记请用 Windows 或 macOS，其余宿主能力与 macOS 一致：
+已有本仓库的用户，也可以在程序目录执行对应命令（Windows 在 PowerShell、macOS 与 Linux 在终端中运行）。Linux 目前只覆盖服务与 MCP 安装路径：添加项目所需的原生文件夹选择器尚未实现（`FOLDER_PICKER_UNAVAILABLE`），而**添加项目只有选择器这一条入口**——`POST /api/v1/projects` 只接受选择器签发的一次性 `grantId`，代码里没有「手动指定目录」的入口或参数（2026-09-28 实测：`src/service/http-server.mjs` 的项目创建路由对 `grantId` 之外的键返回 `INVALID_REQUEST`，`src/platform/select-folder.mjs` 在非 win32/darwin 直接抛 `FOLDER_PICKER_UNAVAILABLE`）。Linux 也不支持原生图片选择器（`IMAGE_PICKER_UNAVAILABLE`）。需要添加项目或选择本地头像时，请使用 Windows 或 macOS。
 
 ```sh
 # Codex
@@ -28,7 +28,9 @@ npm run setup:zcode
 
 ## 当前开发版本
 
-`0.1.0-alpha.68`（发布候选）— 汇总 alpha.61 之后的界面改进、开放 PR 提醒及审计修复，完整保留本地 alpha.67 成果和 PR #30、#31 的修正。送审后异常如实保留上传事实，审核失败与接入恢复分别提供下一步；特殊 Node 安装路径的 Git 驱动验证使用真实能力控制。版本、完整 CI、发布包及手动升级范围见 [alpha.68 发布页](https://github.com/mhgd3250905/ugk-cockpit/releases/tag/v0.1.0-alpha.68)；发布前完成独立审核，服务在线版本仍须单独核对。
+`0.1.0-alpha.69`（开发候选，未发布）保护本地文件，限制送审和合并只推送指定版本，并修复接入与结束失败后的会话状态。工作台支持在重新确认位置时撤销过期或未接手的主项目邀请。安装器会核对服务实际打开的数据库。详见[阶段记录](docs/PHASE1_VERTICAL_SLICE.md)。
+
+`0.1.0-alpha.68`（已预发布） 汇总 alpha.61 之后的界面改进、开放 PR 提醒及审计修复，完整保留本地 alpha.67 成果和 PR #30、#31 的修正。送审后异常如实保留上传事实，审核失败与接入恢复分别提供下一步；特殊 Node 安装路径的 Git 驱动验证使用真实能力控制。版本、完整 CI、发布包及手动升级范围见 [alpha.68 发布页](https://github.com/mhgd3250905/ugk-cockpit/releases/tag/v0.1.0-alpha.68)。服务在线版本仍须单独核对。
 
 
 `0.1.0-alpha.67`（历史开发候选，改动已纳入 alpha.68）— 项目总览的卡片与列表、项目详情增加开放 PR 提醒，可展开查看编号、标题和链接。任一开放 PR 都算未处理，包含草稿及全部目标分支；点击“复制审核推进指令”时重新查询，并生成带项目、GitHub 代码位置、PR 编号和目标分支的指令。检查中在项目右上角显示动画，没有 GitHub 或查询异常时隐藏提醒；后台仍保留未知语义，提醒不改变已有工作会话状态。查询和复制均不修改代码或执行审核、评论、合并。[功能范围与使用说明](docs/OPEN_PR_REMINDERS.md)。开发候选的验证与本机服务切换分别记录，不以源码版本推断在线版本。
@@ -89,7 +91,7 @@ npm run setup:zcode
 
 2026-09-22 源码已合并至 main 并完成复审；本机服务仍运行 alpha.48 / schema 29，未迁移正式数据库。部署 alpha.49 需按规程备份并重启（重启即对正式库执行 schema 30 迁移），待用户授权后执行；已知限制与部署边界见[本机服务恢复](docs/LOCAL_SERVICE_RECOVERY.md)。
 
-> 上面这行的「仍在 alpha.48 / schema 29」只是 2026-09-22 的现场快照，已经过期。正式库此后完成过 schema 29 → 30 迁移，当前实际运行版本、schema 与核对记录一律以[本机服务恢复](docs/LOCAL_SERVICE_RECOVERY.md)中最新的「部署验收」小节为准；本文件不重复登记运行版本，以免再次过期。
+> 上面这行的「仍在 alpha.48 / schema 29」只是 2026-09-22 的现场快照，已经过期。正式库此后完成过 schema 29 → 30 迁移，历次部署验收见[本机服务恢复](docs/LOCAL_SERVICE_RECOVERY.md)。当前运行版本、数据目录和 schema 需在本机重新核对。
 
 以下为 alpha.48 的宿主身份记录：
 
@@ -139,7 +141,9 @@ alpha.44 的工作说明复制区、开发空间操作、工作线聚焦及顶�
 
 项目卡片现在统一通过 init 指令“交给 AI”：空项目、刚派发的新任务和已经开发到一半的项目使用同一入口。Agent 调用 `$cockpit-init` 后，Skill 通过 MCP 建立 active session；Cockpit 将调用时的代码状态作为接入基线，保留全部已有改动，并在存在标准交接手册时一并返回最近上下文。接入前的改动不会被自动归属给 Agent。
 
-工作中的 AI 可通过 `$cockpit-progress` 主动记录进展；成功 commit、改变 `HEAD` 的 merge/rebase/cherry-pick、发布 tag 等有效 Git 检查点也会尽量自动记录，`status`、`diff`、`log`、`add` 和失败命令不会制造噪声。需要核对当前阶段 delta 时，用户显式调用 `$cockpit-closeout`；它先只读发现并核对适用项目入口声明的 canonical 来源，完整列出 tracked/untracked 状态和归属，绑定验证证据到 source state，只有 Preflight 通过后才修正确定的对齐项、运行必要验证，形成或复用本地 commit；普通本地收束与 commit 独立成功，具备活跃会话与 MCP 条件时可选记录一个非终态 progress 检查点，不因该 commit 再额外触发通用 progress，登记跳过或失败不阻断本地成果和已授权的普通 push。无法判定 canonical、归属或证据适用性等本地门槛缺失时只报告，不编辑或 commit。需要换聊天但继续同一阶段时，用户显式调用 `$cockpit-relay`；只有用户显式选择结束结果时，才调用 `$cockpit-handoff` 生成标准交接手册；选择 `completed` 会在同一手动 handoff 工作流中伴随执行或复用对当前 HEAD 仍有效的本地 closeout，不以 progress 回执为硬前置。功能完成、测试通过、Git commit 或上下文堆积都不会自动结束阶段。Cockpit 生成的短期接入与接力消息不含本地路径和 API token。
+工作中的 AI 可通过 `$cockpit-progress` 主动记录进展；成功 commit、改变 `HEAD` 的 merge/rebase/cherry-pick、发布 tag 等有效 Git 检查点也会尽量自动记录，`status`、`diff`、`log`、`add` 和失败命令不会制造噪声。需要核对当前阶段 delta 时，用户显式调用 `$cockpit-closeout`；它先只读发现并核对适用项目入口声明的 canonical 来源，完整列出 tracked/untracked 状态和归属，绑定验证证据到 source state，只有 Preflight 通过后才修正确定的对齐项、运行必要验证，形成或复用本地 commit；普通本地收束与 commit 独立成功，具备活跃会话与 MCP 条件时可选记录一个非终态 progress 检查点，不因该 commit 再额外触发通用 progress，登记跳过或失败不阻断本地成果和已授权的普通 push。无法判定 canonical、归属或证据适用性等本地门槛缺失时只报告，不编辑或 commit。需要换聊天但继续同一阶段时，用户显式调用 `$cockpit-relay`；只有用户显式选择结束结果时，才调用 `$cockpit-handoff` 生成标准交接手册；选择 `completed` 会在同一手动 handoff 工作流中伴随执行或复用对当前 HEAD 仍有效的本地 closeout，不以 progress 回执为硬前置。功能完成、测试通过、Git commit 或上下文堆积都不会自动结束阶段。
+
+接入、接力和授权转交指令包含一次性授权码，已知项目目录时还会显示本地绝对路径。只把完整指令交给目标项目的指定聊天。指令不包含本地 API token。
 
 Phase 0 已验证的基础能力继续保留：
 
@@ -165,7 +169,7 @@ npm run serve
 
 Windows 用户也可运行 `launch-cockpit.cmd`，macOS 用户可执行 `./launch-cockpit.sh`；启动器会处理数据目录定位、Node 版本检查、必要的前端构建和后台运行。
 
-然后打开 `http://127.0.0.1:41737`。数据默认保存在 Windows 的 `%LOCALAPPDATA%\UGK Cockpit`、macOS 的 `~/Library/Application Support/UGK Cockpit`、Linux 的 `$XDG_DATA_HOME/UGK Cockpit`（未设置时为 `~/.local/share/UGK Cockpit`）；也可以用 `--data-directory` 指定其他位置，安装器的 `dataDirectory` 返回实际使用的路径。项目代码不会被 Cockpit 自动清理、提交、上传或删除。
+然后打开 `http://127.0.0.1:41737`。数据默认保存在 Windows 的 `%LOCALAPPDATA%\UGK Cockpit`、macOS 的 `~/Library/Application Support/UGK Cockpit`、Linux 的 `$XDG_DATA_HOME/UGK Cockpit`（未设置时为 `~/.local/share/UGK Cockpit`）；也可以在直接启动 `node src/main.mjs` 时用 `--data-directory` 指定绝对路径。安装器使用的目录及其 `dataDirectory` 回执见[安装说明](docs/AGENT_INSTALL.md)。项目代码不会被 Cockpit 自动清理、提交、上传或删除。
 
 脚本可用 `curl http://127.0.0.1:41737/health` 免认证检查存活，响应包含 `status` 和 `version`。它不代表项目数据验收通过；受保护的 `/api/*` 接口仍需认证。浅克隆 `git clone --depth 1 https://github.com/mhgd3250905/ugk-cockpit.git` 可用于安装、运行及通常的后续更新；需要完整历史时执行 `git fetch --unshallow`。
 
@@ -199,7 +203,7 @@ npm run install:skills:codex
 
 ## 本地验证
 
-日常编辑使用 `npm run test:quick` 获取快速反馈，再执行本次改动的定向测试。快组不是完整门禁；`npm test` 仍运行全量，也支持 `npm test -- test/某文件.test.mjs`。CI 先做快组与网页构建，再由两个独立 Windows 分片各自串行运行：两片合计覆盖完整套件（含 Phase 0），每项在完整门禁中执行一次，两片均成功才算通过。`npm run test:phase0` 保留作诊断，不在全量后重复执行。详见[测试入口](docs/TESTING.md)。
+日常编辑使用 `npm run test:quick` 获取快速反馈，再执行本次改动的定向测试。快组不是完整门禁；`npm test` 仍运行全量，也支持 `npm test -- test/某文件.test.mjs`。CI 先做快组与网页构建，随后在两个独立的 Windows 环境中分片运行全量测试。每片最多并行运行两个测试文件，文件内默认串行。两片合计覆盖完整套件（含 Phase 0），每项在完整门禁中执行一次，两片均成功才算通过。`npm run test:phase0` 保留作诊断，不在全量后重复执行。详见[测试入口](docs/TESTING.md)。
 
 要求 Node.js 24，最低 24.15.0（`>=24.15.0 <25`）：
 

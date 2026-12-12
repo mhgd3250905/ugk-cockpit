@@ -4,9 +4,11 @@ import {
   parseCommandResponse,
 } from './command-journal.mjs';
 import { readSessionContext } from './assignments.mjs';
+import { insertPushAttempt, preparePushTarget, pushFailure, readPushFingerprint } from './push-target.mjs';
 import {
   acquireRepositoryLock,
   createSubmission,
+  readRepositoryLock,
   releaseRepositoryLock,
 } from './integrations.mjs';
 import {
@@ -16,13 +18,11 @@ import {
 import { probeGitWorktree } from '../git/probe.mjs';
 import { assertRepositoryAllowed } from '../git/repository-policy.mjs';
 import {
-  choosePushRemote,
   createSubmissionCommit,
   ensureLocalCommitIdentity,
   hasUncommittedChanges,
   isCommitDescendant,
   isRecoverableSubmissionCommit,
-  listGitRemotes,
   pushSubmissionBranch,
   readHeadMetadata,
   rejectUnsupportedSubmitFeatures,
@@ -293,12 +293,11 @@ export async function submitDevelopmentSpace(db, request = {}, options = {}) {
       if (sourceObservation.after.branch !== space.branch) {
         return failCommand(db, commandId, { ok: false, code: 'SOURCE_BRANCH_CHANGED' }, options);
       }
-      const remotes = await (options.listGitRemotes ?? listGitRemotes)(context.canonicalPath);
-      let remoteName;
+      let target;
       try {
-        remoteName = choosePushRemote(remotes);
+        target = await preparePushTarget(context.canonicalPath, options);
       } catch (error) {
-        return failCommand(db, commandId, { ok: false, code: error.code, message: error.message }, options);
+        return failCommand(db, commandId, pushFailure(error, 'PUSH_TARGET_UNVERIFIED'), options);
       }
       try {
         await (options.rejectUnsupportedSubmitFeatures ?? rejectUnsupportedSubmitFeatures)(context.canonicalPath);
@@ -307,7 +306,7 @@ export async function submitDevelopmentSpace(db, request = {}, options = {}) {
       }
       const timestamp = now(options);
       const commitMessage = `${summary}\n\nUGK-Cockpit-Command: ${commandId}`;
-      db.prepare(`
+      insertPushAttempt(db, commandId, target, () => db.prepare(`
         INSERT INTO submission_attempts (
           command_id, session_id, assignment_revision, project_id, space_id,
           source_worktree_id, target_worktree_id, source_branch, target_branch,
@@ -327,12 +326,12 @@ export async function submitDevelopmentSpace(db, request = {}, options = {}) {
         targetObservation.after.branch,
         sourceObservation.after.head,
         targetObservation.after.head,
-        remoteName,
+        target.remoteName,
         summary,
         commitMessage,
         timestamp,
         timestamp,
-      );
+      ));
       attempt = readSubmissionAttempt(db, commandId);
       await options.faultInjector?.('after_attempt_prepared', attempt);
     }
@@ -348,6 +347,13 @@ export async function submitDevelopmentSpace(db, request = {}, options = {}) {
       };
     }
 
+    const targetFingerprint = readPushFingerprint(db, attempt);
+    if (['prepared', 'local_saved'].includes(attempt.state) && !targetFingerprint) {
+      return {
+        ok: false, code: 'PUSH_TARGET_UNVERIFIED', humanActionRequired: true,
+        localSaved: Boolean(attempt.sourceCommit), pushed: false,
+      };
+    }
     if (attempt.state === 'prepared') {
       const sourceObservation = await probe(context.canonicalPath);
       validateObservation(sourceObservation, {
@@ -440,7 +446,8 @@ export async function submitDevelopmentSpace(db, request = {}, options = {}) {
         repositoryIdentity: context.repositoryIdentity,
         worktreeIdentity: context.worktreeIdentity,
       }, 'source');
-      if (sourceObservation.after.head !== attempt.sourceCommit || sourceObservation.after.hasChanges) {
+      if (sourceObservation.after.branch !== attempt.sourceBranch
+        || sourceObservation.after.head !== attempt.sourceCommit || sourceObservation.after.hasChanges) {
         updateAttempt(db, commandId, {
           state: 'attention',
           last_error_code: 'SOURCE_CHANGED_AFTER_SAVE',
@@ -448,14 +455,31 @@ export async function submitDevelopmentSpace(db, request = {}, options = {}) {
         }, options);
         return { ok: false, code: 'SOURCE_CHANGED_AFTER_SAVE', humanActionRequired: true, localSaved: true, pushed: false };
       }
-      options.assertSessionWrite?.(sessionId);
+      const beforeWrite = () => {
+        options.assertSessionWrite?.(sessionId);
+        const current = readSessionContext(db, sessionId);
+        if (!current.ok || current.worktreeId !== context.worktreeId
+          || checkSubmissionOwnership(db, { context: current, sessionId, expectedRevision, attempt })) {
+          throw Object.assign(new Error('Submission ownership changed.'), { code: 'SESSION_NOT_ACTIVE' });
+        }
+        const held = readRepositoryLock(db, project.repository_identity, options);
+        if (!held || held.holder !== lockHolder || held.lockId !== lock.lockId || held.isExpired) {
+          throw Object.assign(new Error('Submission repository lock was lost.'), { code: 'REPOSITORY_LOCKED' });
+        }
+      };
+      beforeWrite();
       try {
         await (options.pushSubmissionBranch ?? pushSubmissionBranch)(context.canonicalPath, {
+          beforeWrite,
           remote: attempt.remoteName,
+          targetFingerprint,
           branch: attempt.sourceBranch,
+          commit: attempt.sourceCommit,
         });
       } catch (error) {
-        return retryableAttemptError(db, attempt, 'PUSH_FAILED', error.message, {
+        if (error?.beforeWriteRefused) throw error;
+        const failure = pushFailure(error, 'PUSH_FAILED');
+        return retryableAttemptError(db, attempt, failure.code, failure.message, {
           sourceCommit: attempt.sourceCommit,
           remote: attempt.remoteName,
         }, options);

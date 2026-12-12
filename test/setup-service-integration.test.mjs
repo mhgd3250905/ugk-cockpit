@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -32,7 +32,7 @@ test('installer starts a real isolated service and verifies an existing project 
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await bounded(closed, 5000, 'Fixture service did not exit');
     }
-    rmSync(directory, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   const repository = path.join(directory, 'repository');
   mkdirSync(repository);
@@ -54,6 +54,17 @@ test('installer starts a real isolated service and verifies an existing project 
     });
     assert.equal(registered.ok, true);
   } finally { db.close(); }
+
+  // A second installation can have exactly the same projects, names and
+  // history. Make a byte-for-byte copy only while the fixture is closed.
+  const otherDirectory = path.join(directory, 'other-installation');
+  mkdirSync(otherDirectory);
+  copyFileSync(dbPath, path.join(otherDirectory, 'cockpit.db'));
+  // The main file is identical through either hard link, but SQLite would
+  // look for a different pair of WAL and SHM files in this directory.
+  const linkedDirectory = path.join(directory, 'linked-installation');
+  mkdirSync(linkedDirectory);
+  linkSync(dbPath, path.join(linkedDirectory, 'cockpit.db'));
 
   let serviceUrl;
   const calls = [];
@@ -110,4 +121,24 @@ test('installer starts a real isolated service and verifies an existing project 
   const registered = calls.findIndex((row) => row.includes('--json'));
   assert.ok(verified > calls.findIndex((row) => row[0] === 'start'));
   assert.ok(registered > verified);
+  await assert.rejects(verifyServiceData(otherDirectory, serviceUrl), /Database\/service file mismatch/);
+  await assert.rejects(verifyServiceData(linkedDirectory, serviceUrl), /Database\/service file mismatch/);
+  assert.deepEqual(readdirSync(linkedDirectory), ['cockpit.db']);
+  assert.equal(await verifyServiceData(directory, serviceUrl), 1);
+
+  const shell = await fetch(serviceUrl, { signal: AbortSignal.timeout(3000) });
+  const cookie = shell.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ');
+  await shell.body?.cancel();
+  const verify = { 'x-ugk-verify-database': '1' };
+  for (const [route, headers, expectedStatus] of [
+    ['health', verify, 200],
+    ['api/v1/dashboard', verify, 401],
+    ['api/v1/dashboard', { cookie }, 200],
+    ['api/v1/dashboard', { ...verify, authorization: 'Bearer isolated-setup-service-test-token' }, 200],
+  ]) {
+    const response = await fetch(new URL(route, serviceUrl), { headers, signal: AbortSignal.timeout(3000) });
+    await response.body?.cancel();
+    assert.equal(response.status, expectedStatus);
+    assert.equal(response.headers.get('x-ugk-database-identity'), null);
+  }
 });

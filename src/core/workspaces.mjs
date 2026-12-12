@@ -40,6 +40,7 @@ import {
   countIgnoredWorktreeEntries,
   createGitWorktree,
   generateStableBranchName,
+  hasHiddenTrackedEntries,
   isStableWorkspaceBranch,
   listGitWorktrees,
   removeGitWorktree,
@@ -1490,12 +1491,14 @@ export async function removeDevelopmentWorkspace(db, request = {}, options = {})
     // bring it back, so the removal asks first.
     // The probe must fail like the one above: an escaping throw would leave the
     // lifecycle reservation held open with no journaled outcome.
+    let hiddenTracked;
     let ignored;
     try {
       // Its own budget, not the removal effect's 15s: this is a read-only probe.
       ignored = await (options.countIgnoredWorktreeEntries ?? countIgnoredWorktreeEntries)(
         space.canonicalPath,
       );
+      hiddenTracked = await hasHiddenTrackedEntries(space.canonicalPath);
     } catch (error) {
       // Same settled shape as the dirty probe above: git failures surface as a
       // raw exit code (128) or ETIMEDOUT, and an unmapped code would collapse
@@ -1506,6 +1509,11 @@ export async function removeDevelopmentWorkspace(db, request = {}, options = {})
         spaceId: space.spaceId,
         message: error.message,
       });
+    }
+    // Consent to delete ignored content never covers tracked files whose
+    // local edits might be hidden from the normal status check.
+    if (hiddenTracked) {
+      return failOrUnknown({ ok: false, code: 'WORKSPACE_INDEX_FLAGS_UNSAFE', spaceId: space.spaceId });
     }
     if (ignored.count > 0 && request.userConfirmedIgnoredRemoval !== true) {
       return failOrUnknown({

@@ -18,7 +18,7 @@
 
 ## alpha.64 合并与本机部署验收（2026-10-01）
 
-PR #29 经补修后以 `4df7194639bcd98a092849d22acb755ca4ff1608` 合并，本地主目录从 alpha.63 `e98eca7` 快进，重复进展拒绝及原有历史保留。实际源码树与通过完整 CI 的 `3ffb29e` 完全一致；两个 Windows 分片合计 874 项/867 通过/0 失败/7 平台跳过，快组及网页构建通过，详细边界见[阶段记录](PHASE1_VERTICAL_SLICE.md)。该次部署时的开发版本为 alpha.64，没有创建发布标签（本机**运行版本至今仍是 alpha.64**；后续开发候选及其验收见[阶段记录](PHASE1_VERTICAL_SLICE.md)。）
+PR #29 经补修后以 `4df7194639bcd98a092849d22acb755ca4ff1608` 合并，本地主目录从 alpha.63 `e98eca7` 快进，重复进展拒绝及原有历史保留。实际源码树与通过完整 CI 的 `3ffb29e` 完全一致；两个 Windows 分片合计 874 项/867 通过/0 失败/7 平台跳过，快组及网页构建通过，详细边界见[阶段记录](PHASE1_VERTICAL_SLICE.md)。该次部署时的开发版本为 alpha.64，没有创建发布标签。这条记录只描述 2026-10-01 的部署。后续本机验收见上方 alpha.67，当前运行版本须通过 `/health` 实测。
 
 部署前使用 SQLite backup API 保存 `.data/service/backups/before-alpha64-deploy-2026-10-01T02-58-53-030Z.db`。源库与备份均为 schema 31、`integrity_check=ok`、外键错误 0、项目记录 12 条（11 个可见）。既有 `launch-cockpit.ps1 -RepoDirectory E:/AII/ugk-cockpit -DataDirectory E:/AII/ugk-cockpit/.data/service -TimeoutSeconds 180 -NoPause` 重新构建网页，核验停止旧 PID 10680（alpha.63），从本仓库入口隐藏启动 PID 49280，继续使用原 `.data/service`。启动器输出验收成功后，内层 PowerShell 已退出，但宿主包装 shell PID 43240 未返回；核实身份后仅终止该包装进程，未递归停止新服务。包装 shell 的停留原因未定位，不将这次操作记成外层命令正常退出。
 
@@ -258,7 +258,13 @@ Windows 启动器将自身信息写入独立的 `launcher-<时间戳>.log`，服
 
 ## 启动与维护要求
 
-1. 服务返回 HTTP 200 或 `/health` 正常，只证明服务可响应。复用、启动或重启后，还应核对磁盘记录与 `/api/v1/dashboard` 的项目集合，并验证全部已有项目详情可加载；人工验收同时查看项目历史。已有项目的实例突然返回空列表时，不得报告启动验收成功。
+自 alpha.69 起，`scripts/verify-service-data.mjs` 同时核对 `cockpit.db` 和所在目录。服务在开库时记录两者的设备号、文件编号和创建时间的联合摘要，不持久化。只有携带 `x-ugk-verify-database: 1` 的已认证浏览器会话请求 `/api/v1/dashboard` 时，才会在响应头 `x-ugk-database-identity` 返回摘要。服务不在该响应头中提供文件路径。
+
+脚本先比较服务返回的摘要与所选位置的摘要，确认一致后才用 SQLite 只读打开数据库，核对详情后再检查一次。即使两个目录中的 `cockpit.db` 是同一文件的硬链接，也可能各自使用独立的 `-wal`、`-shm` 文件。核对脚本会在开库前拒绝错误目录，避免在那里生成另一组配套文件。
+
+即使两份数据库中的项目编号相同，文件身份不同也会拒绝验收。旧服务缺少身份响应头时，先核对实际启动目录、服务版本和所用数据目录，再按[版本与更新管理](VERSIONING.md)切换到匹配版本。核对失败不会替换数据库、重启服务或重建项目。
+
+1. 服务返回 HTTP 200 或 `/health` 正常，只证明服务可响应。复用、启动或重启后，核对磁盘中未归档、未移除的项目 ID 与 `/api/v1/dashboard` 的可见项目集合，拒绝重复项目 ID，并逐项确认详情返回的项目 ID 与请求一致。人工验收同时查看项目历史。归档和移除的记录另行核对。已有可见项目的实例突然返回空列表时，不得报告启动验收成功。
 2. 不得在服务运行时替换、恢复或同步覆盖实际所选数据目录中的数据库及其配套文件。默认目录为 Windows 的 `%LOCALAPPDATA%\UGK Cockpit`、macOS 的 `~/Library/Application Support/UGK Cockpit`、Linux 的 `$XDG_DATA_HOME/UGK Cockpit`（未设置时为 `~/.local/share/UGK Cockpit`）；本机保存的 `.data/service` 等自定义目录同样受保护。需要恢复或迁移数据时，先核实并停止占用服务，确认进程退出，再按 SQLite 一致性恢复流程处理。不要把运行中的目录当普通文件夹直接覆盖。
 3. 备份使用 SQLite backup API（可复用 `src/core/backup.mjs` 的 `createConsistentBackup`），并验证备份可读；不要只复制 `cockpit.db` 而遗漏 WAL 中的已提交数据。
 4. 不随意删除 `cockpit.db-wal`、`cockpit.db-shm`、`service.lock`，不以重新 init、重新添加项目或重置数据作为空列表的修复手段。
@@ -272,7 +278,7 @@ Windows 启动器将自身信息写入独立的 `launcher-<时间戳>.log`，服
 4. 对确认的旧文件句柄问题，先创建并验证一致性备份，再停止准确识别的旧服务，重新启动。若启动失败，先查看本次错误日志，不循环清锁或重置数据。
 5. 刷新浏览器以更新服务重启后的会话凭据，验证项目列表、详情和历史记录。MCP 需要另行只读检查；若返回未绑定，遵循原有会话确认流程，不重新 init。
 
-上述措施是操作约束与验收要求；当前服务尚未实现运行中文件替换的自动检测。文档不能保证外部程序不再替换文件，不能将本次记录描述为已部署自动防护。
+文件身份仅在启动和执行核对脚本时检查。服务运行期间没有持续监视文件替换，身份检查也不能检测同一文件内容被原地改写。仍须遵守一致性备份和停止服务后再恢复的要求。
 
 后续发现的 ZCode MCP 认证故障及同路径不同凭据文件证据，见 [MCP 认证恢复记录](MCP_AUTH_RECOVERY.md)。认证恢复应在原聊天验收，不能仅以独立进程调用成功为准。
 

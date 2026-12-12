@@ -5,7 +5,9 @@ import {
   canonicalJson,
   parseCommandResponse,
   readCommand,
+  requestDigest,
 } from './command-journal.mjs';
+import { cancelPendingInvitations } from './manual-records.mjs';
 import { withImmediateTransaction } from './database.mjs';
 import { statIdentityPair } from './identity-migration.mjs';
 import { resolveProjectAvatar } from './project-avatars.mjs';
@@ -309,7 +311,7 @@ export function refreshProject(db, request) {
   });
 }
 
-function readRebindConflict(db, projectId, scopeWorktreeIds, oldRepositoryIdentity) {
+function readRebindConflict(db, projectId, scopeWorktreeIds, oldRepositoryIdentity, pendingIds) {
   const placeholders = scopeWorktreeIds.map(() => '?').join(', ');
   // 转交冻结窗口：签发了转交授权但尚未被接手（pending，含已过期——过期只
   // 让接手码失效，冻结保留）的会话没有任何可写持有者：原聊天已被冻结，
@@ -337,7 +339,7 @@ function readRebindConflict(db, projectId, scopeWorktreeIds, oldRepositoryIdenti
       WHERE (project_id = ? OR worktree_id IN (${livePlaceholders}))
         AND status IN ('pending', 'accepted', 'active')
     `).all(projectId, ...liveWorktreeIds)
-      .find((row) => !frozenWorktreeIds.has(row.worktree_id));
+      .find((row) => !frozenWorktreeIds.has(row.worktree_id) && !pendingIds.has(row.id));
     if (assignment) return { blockingAssignmentId: assignment.id, assignmentStatus: assignment.status };
   }
   if (oldRepositoryIdentity) {
@@ -362,6 +364,7 @@ export function confirmProjectLocation(db, request) {
     repositoryIdentity: observation.repositoryIdentity,
     worktreeIdentity: observation.worktreeIdentity,
     ...(grantId ? { grantId } : {}),
+    ...(request.cancelPendingDigest ? { cancelPendingDigest: request.cancelPendingDigest } : {}),
   };
   const begun = beginCommand(db, {
     commandId,
@@ -404,7 +407,21 @@ export function confirmProjectLocation(db, request) {
     // under it: its snapshots would no longer reconcile with the rebound
     // identities and the run could never finish. The user has to end or
     // take over first, in the workbench.
-    const conflict = readRebindConflict(db, projectId, scopeWorktreeIds, oldRepositoryIdentity);
+    // An invitation bound to the old location cannot be accepted or reissued
+    // after the location changes. Only never-accepted invitations to this
+    // project's primary folder are eligible for explicit retirement.
+    const changed = oldWorktreeIdentity !== observation.worktreeIdentity
+      || oldRepositoryIdentity !== observation.repositoryIdentity;
+    const invitations = changed ? db.prepare(`
+      SELECT a.id, a.revision, g.id AS grantId, g.state FROM assignments a
+      LEFT JOIN dispatch_grants g ON g.assignment_id = a.id
+      WHERE a.project_id = ? AND a.worktree_id = ? AND a.status = 'pending'
+        AND a.session_id IS NULL AND a.accepted_grant_id IS NULL AND a.accepted_at IS NULL
+      ORDER BY a.id, g.id
+    `).all(projectId, project.worktree_id) : [];
+    const pendingIds = new Set(invitations.map((item) => item.id));
+    if (invitations.some((item) => !item.grantId || item.state === 'accepted')) pendingIds.clear();
+    const conflict = readRebindConflict(db, projectId, scopeWorktreeIds, oldRepositoryIdentity, pendingIds);
     if (conflict) {
       return failCommand(db, commandId, {
         ok: false,
@@ -414,6 +431,23 @@ export function confirmProjectLocation(db, request) {
       });
     }
 
+    let cancelledInvitations = 0;
+    if (pendingIds.size) {
+      const pendingDigest = requestDigest({
+        projectId, oldWorktreeIdentity, oldRepositoryIdentity, invitations,
+        worktreeIdentity: observation.worktreeIdentity, repositoryIdentity: observation.repositoryIdentity,
+      });
+      if (pendingDigest !== request.cancelPendingDigest) {
+        return failCommand(db, commandId, {
+          ok: false, code: 'PROJECT_LOCATION_PENDING_INVITATIONS', projectId,
+          pendingCount: pendingIds.size, pendingDigest,
+        });
+      }
+      cancelledInvitations = cancelPendingInvitations(db, projectId, project.worktree_id);
+      if (cancelledInvitations !== pendingIds.size) throw new Error('Pending invitation set changed.');
+    } else if (request.cancelPendingDigest !== undefined) {
+      return failCommand(db, commandId, { ok: false, code: 'PROJECT_LOCATION_CONFIRMATION_STALE', projectId });
+    }
     const hasChanges = observation.after.hasChanges ? 1 : 0;
     const folderProject = observation.repositoryIdentity.startsWith('folder:');
     const status = project.stage === 'paused'
@@ -517,6 +551,7 @@ export function confirmProjectLocation(db, request) {
       statusReason,
       observedAt: observation.observedAt,
       locationConfirmed: true,
+      cancelledInvitations,
       reboundWorktreeIds,
       git: {
         head: observation.after.head ?? null,

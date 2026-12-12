@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
+import { CSPProvider } from '@base-ui/react/csp-provider';
 import { Button, buttonVariants } from '@appica/ui-react/button';
 import { Badge } from '@appica/ui-react/badge';
 import {
@@ -949,7 +950,7 @@ function App() {
 
   // WORKTREE_IDENTITY_CHANGED 的用户确认出路：重新选择同一文件夹后，由服务端
   // 在事务和命令日志中把项目身份更新为当前这份代码，保留全部历史记录。
-  async function confirmProjectLocationFlow(project) {
+  async function confirmProjectLocationFlow(project, cancelPendingDigest) {
     setBusy(true);
     setNotice(null);
     try {
@@ -967,18 +968,33 @@ function App() {
       }
       const result = await api(`/api/v1/projects/${encodeURIComponent(project.id)}/confirm-location`, {
         method: 'POST',
-        body: JSON.stringify({ commandId: crypto.randomUUID(), grantId: selection.grantId }),
+        body: JSON.stringify({ commandId: crypto.randomUUID(), grantId: selection.grantId, cancelPendingDigest }),
       });
+      // The open dialog holds its own snapshot. Its old invitation no longer
+      // exists after confirmation, but the chosen agent and goal still apply.
+      if (result.cancelledInvitations && handoffProject?.id === project.id) {
+        setHandoffProject({ ...handoffProject, pendingAssignment: null });
+        setDispatch(null);
+      }
       await refresh({
         successNotice: {
           tone: 'success',
           message: `已确认 ${result.name} 的当前代码位置。`,
-          impact: '项目的历史记录全部保留，现在可以继续交给 AI 接手。',
+          impact: result.cancelledInvitations
+            ? `已撤销 ${result.cancelledInvitations} 条旧邀请，历史记录保留。请重新生成接手指令。`
+            : '项目的历史记录全部保留，现在可以继续交给 AI 接手。',
           actionLabel: '知道了',
           retry: () => setNotice(null),
         },
       });
     } catch (error) {
+      if (error.code === 'PROJECT_LOCATION_PENDING_INVITATIONS' && error.pendingDigest) {
+        setNotice(createErrorNotice(error, {
+          actionLabel: `撤销 ${error.pendingCount} 条旧邀请并重新选择文件夹`,
+          retry: () => confirmProjectLocationFlow(project, error.pendingDigest),
+        }));
+        return;
+      }
       setNotice(createErrorNotice(error, {
         message: '没有完成代码位置确认。',
         impact: '项目记录保持原样，项目代码不受影响。',
@@ -3824,7 +3840,7 @@ function HandoffModal({
               </Field>
 
               <div className="expiry-hint">
-                接手码有效期至 <strong>{formatTime(dispatch.expiresAt)}</strong>。消息中不包含本地物理路径或主 API 密钥。
+                接手码有效期至 <strong>{formatTime(dispatch.expiresAt)}</strong>。消息包含项目目录和一次性接手码，请只发送给目标聊天。
               </div>
             </div>
           )}
@@ -4144,4 +4160,8 @@ function SpaceActionModal({ action, busy, onClose, onConfirm }) {
 
 export { ConfirmFolderModal, ConfirmAddModal, EditProjectModal };
 
-createRoot(document.getElementById('root')).render(<App />);
+createRoot(document.getElementById('root')).render(
+  <CSPProvider disableStyleElements>
+    <App />
+  </CSPProvider>,
+);

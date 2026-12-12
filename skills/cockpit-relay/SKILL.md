@@ -21,7 +21,7 @@ MCP bridge 的 scoped credential 与 connection handle 由 bridge 和服务内�
 - 只有工具返回 `canContinue: true`、`status: "active"`、有效 `sessionId` 和 `revision` 时，才可继续准备 relay。
 - 返回 `awaiting_resume`、已结束、`ambiguous` 或其他不可继续状态时，停止写入并如实说明；不要用同目录候选自动接续。
 - 返回 `bindingReason: "held_by_another_chat"`，或返回 `bindingReason: "replaced"` 且带有 `owner` 时，这是安全拒绝，不是服务故障：先向用户报告 `owner` 中可用的持有类型、任务、Agent 和最后活动时间。平台不会把其他聊天的定位符下发给非持有聊天（`identityWithheld: true` 就是这个边界），因此不得描述、猜测或从别处补全具体宿主与会话 ID；要确认是哪一个聊天，请用户在工作台的会话接续面板查看。`holderType: "durable_chat"` 表示工作由某个已识别聊天持有；`"previous_mcp_connection"` 表示宿主没有提供稳定聊天 ID，只能确认是此前受认证连接持有。两种情况都不得自动写入、重新 init 或绕过绑定。
-- 这时只提供用户选择：回到持有人继续；或由用户在工作台的“会话接续与转交”面板授权其他聊天接手。聊天中的口头确认不能签发转交权限，不再使用旧的两步 takeover。只有用户提供工作台生成的接手指令后，调用 `ugk_work_takeover`，参数为其中的 `sessionId`、`transferCode` 和新的 `clientRequestId`。成功后先空参 context 确认可继续，再执行用户安排；接手本身就是新聊天的节点。授权过期、目标不符或已撤销时回工作台处理，不循环 takeover。用户取消转交也必须在工作台操作。
+- 用户可回到持有人继续，或在工作台的“会话接续与转交”面板授权其他聊天接手。只有用户提供工作台生成的接手指令后，才用其中的 `sessionId`、`transferCode` 和新的 `clientRequestId` 调用 `ugk_work_takeover`。成功后用 `ugk_work_context({})` 核对同一会话和 `canContinue: true`。如果宿主无法解析工作目录，接手和随后的查询均可按下文规则带上 `declaredWorkspace`。接手本身就是新聊天的节点。授权过期、目标不符或已撤销时回工作台处理，不循环接手。取消转交也必须在工作台操作。
 - 返回 `transfer_pending` 时，旧聊天已被冻结；只允许使用用户提供的工作台接手指令或由用户在平台取消。返回 `inspect_binding` 时保留诊断并停止写入，不把它解释为另一聊天已接手，不自动生成 Relay。其他 stale 情况按服务明确的恢复动作处理，不能凭旧绑定自动取回。
 - 返回 `requiresUserConfirmation: true` 且 `bindingStatus: "unbound"` 时，只向用户确认是否“继续此工作会话”。用户确认后，使用上一次 context 返回的 `sessionId` 与 `revision` 成对调用 `ugk_work_context` 的 `confirmSessionId` 和 `expectedRevision`；确认期间 revision 变化则重新查询并再次确认。
 - 只有确认调用返回 `bindingEstablished: true`、`canContinue: true`、`status: "active"` 后，才可准备 relay。context 确认建立当前聊天绑定：支持宿主身份时由服务持久保存；未适配客户端也会以受认证 MCP 连接摘要持久记录，服务或 MCP 重启后必须由用户确认接手；context 本身不改变平台工作会话、租约、心跳或 revision。
@@ -95,7 +95,8 @@ Codex/ZCode 的平台与宿主会话 ID 由每次 MCP 请求元数据传入；�
 ## 不变量与失败处理
 
 - `clientRequestId` 必须非空且唯一。传输结果不确定时，使用相同的 ID 重发完全相同的 payload；不要换 ID 或修改 revision。
-- 请求中严禁携带 `path`、`projectId` 或 `worktreeId`；`ugk_work_resume` 新请求只包含 `continueCode`、`clientRequestId`，以及宿主不提供工作目录时按接力消息「项目目录」行传入的 `declaredWorkspace`，不得追加旧过期确认字段或 `currentTask`、`currentState`；`ugk_work_takeover` 只允许 `sessionId`、`clientRequestId`、`transferCode`，授权只来自用户在工作台生成的指令；`ugk_work_relay` 不得携带 `reason`、`nextTask` 等未定义字段；MCP 会绑定当前工作目录并负责权限、CAS revision 与状态流转。
+- 不得传 `path`、`projectId`、`worktreeId` 或本地凭据。`ugk_work_resume` 必填 `continueCode`、`clientRequestId`，`ugk_work_takeover` 必填 `sessionId`、`clientRequestId`、`transferCode`。两者唯一可选参数是 `declaredWorkspace`。只有宿主无法解析工作目录，且已核对当前工作区与接力或转交指令中的「项目目录」一致时，才可传入该绝对路径。需要在同一宿主核对接手结果时，`ugk_work_context` 也可带上同一声明。
+- 不得向 `ugk_work_resume` 追加旧过期确认字段或 `currentTask`、`currentState`。接手授权只来自工作台。`ugk_work_relay` 不接受 `declaredWorkspace`、`reason`、`nextTask` 等未定义字段。权限、版本校验和状态转换由平台处理。
 - MCP 报错或缺少成功标志时，按具体返回原因处理：待确认按当前聊天确认流程，结果未知按原样重试，已被替代则保留现有归属。只有工具不可用或不支持新参数时，才提示安装/启用或重新连接新版 `ugk-cockpit` 本地 MCP，不把所有错误都归结为需要重连。缺少必要字段不得声称接力准备或恢复成功，也不要因为 context 不可用就重新 init。
-- 诊断信息只使用服务返回的固定 `code`/`reason`/`diagnosticId`/`impact`/`required_action`；不要把 token、connection handle、请求体、路径或异常原文写入接力消息。
+- 诊断信息只使用服务返回的固定 `code`、`reason`、`diagnosticId`、`impact`、`required_action`，不附加 token、连接凭据、请求体、路径或异常原文。原样转交平台生成的 `continueMessage` 时保留其中的「项目目录」行，提醒用户只交给目标聊天。
 - 恢复成功前不要修改代码；不得清理或重置工作区已有改动。

@@ -196,15 +196,24 @@ export async function assertSafePushTarget(worktreePath, remote, overrides = {})
   const resolved = await runGit(
     worktreePath,
     ['remote', 'get-url', '--push', '--all', remote],
-    overrides,
+    { ...overrides, raw: true },
   );
-  const urls = resolved.stdout.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
-  if (urls.length === 0) {
-    const error = new Error('Push remote has no URL.');
-    error.code = 'UNSAFE_REMOTE_URL';
-    throw error;
+  const urls = resolved.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
+  for (const url of urls) {
+    if (url.trim() !== url || url.includes('\uFFFD')) throw unsafeRemoteUrl('Ambiguous push URL encoding.');
+    validateRemoteUrlSecurity(url, { cwd: worktreePath });
   }
-  for (const url of urls) validateRemoteUrlSecurity(url, { cwd: worktreePath });
+  if (urls.length !== 1) {
+    throw Object.assign(new Error('Expected exactly one push destination.'), { code: 'PUSH_REMOTE_AMBIGUOUS' });
+  }
+  // Bind the exact transport, not a repository identity that folds ports,
+  // schemes or case. Resolve local paths against the actual Git worktree.
+  const local = localPathForGit(urls[0], worktreePath);
+  if (!local && urls[0].startsWith('file://')) throw unsafeRemoteUrl('Invalid local push URL.');
+  const url = local ? realpathSync(local) : urls[0];
+  validateRemoteUrlSecurity(url, { cwd: worktreePath });
+  const fingerprint = createHash('sha256').update(JSON.stringify([remote, urls[0], url])).digest('hex');
+  return { url, fingerprint };
 }
 
 // `remote.<name>.mirror = true` is what `git clone --mirror` writes into the

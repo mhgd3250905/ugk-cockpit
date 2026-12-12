@@ -259,7 +259,7 @@ test('relay advances the same active Run/assignment, stores only a code hash, an
     '',
     '不要重新 init，也不要清理、覆盖或重置已有改动。',
     '恢复成功后告诉我 `sessionId` 和 `revision`，然后等待我的下一步安排。',
-    '如果 `$cockpit-relay` 不可用，请改用 UGK Cockpit MCP 的 `ugk_work_resume`；不要传路径或本地 token。',
+    '如果 `$cockpit-relay` 不可用，请改用 UGK Cockpit MCP 的 `ugk_work_resume`。不要传 path 参数或本地 token。',
   ].join('\n'));
   assert.equal(prepared.continueMessage.split('relay-secret-code').length - 1, 1);
   const codeLine = prepared.continueMessage.split('\n').find((l) => l.includes('relay-secret-code'));

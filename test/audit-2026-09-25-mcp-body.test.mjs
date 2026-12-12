@@ -152,6 +152,43 @@ test('work/finish refuses fields the finish contract does not declare', async (t
   }
 });
 
+test('a conflicting finish rolls back the receipt, run and lease together before retry', async (t) => {
+  const s = await session(t);
+  const progress = await s.post('/api/v1/mcp/work/progress', {
+    sessionId: s.sessionId, clientRequestId: 'progress-1', expectedRevision: s.revision,
+    status: 'working', note: '检查完成前的状态',
+  });
+  assert.equal(progress.status, 200, JSON.stringify(progress.json));
+  const revision = progress.json.revision;
+  const finish = (clientRequestId) => s.post('/api/v1/mcp/work/finish',
+    finishBody(s, { clientRequestId, expectedRevision: revision }));
+  const conflict = await finish('progress-1');
+  assert.equal(conflict.json.code, 'PROGRESS_REQUEST_CONFLICT', JSON.stringify(conflict.json));
+  const db = openCockpitDatabase(s.dbPath, { migrate: false });
+  try {
+    const state = () => ({ ...db.prepare(`
+      SELECT r.lifecycle, r.revision, a.status, a.revision AS assignmentRevision,
+        (SELECT count(*) FROM write_leases WHERE run_id = r.id) AS leases,
+        (SELECT count(*) FROM handoff_receipts WHERE run_id = r.id) AS receipts,
+        (SELECT count(*) FROM snapshots WHERE run_id = r.id AND phase = 'final') AS finals
+      FROM runs r JOIN assignments a ON a.session_id = r.id WHERE r.id = ?
+    `).get(s.sessionId) });
+    assert.deepEqual(state(), {
+      lifecycle: 'active', revision, status: 'active', assignmentRevision: revision,
+      leases: 1, receipts: 0, finals: 0,
+    });
+    const done = await finish('finish-2');
+    assert.equal(done.status, 200, JSON.stringify(done.json));
+    const replay = await finish('finish-2');
+    assert.equal(replay.status, 200, JSON.stringify(replay.json));
+    assert.equal(replay.json.receiptId, done.json.receiptId);
+    assert.deepEqual(state(), {
+      lifecycle: 'completed', revision: revision + 1, status: 'completed', assignmentRevision: revision + 1,
+      leases: 0, receipts: 1, finals: 1,
+    });
+  } finally { db.close(); }
+});
+
 test('work/handoff refuses fields the handoff contract does not declare', async (t) => {
   const s = await session(t);
   const injected = await s.post('/api/v1/mcp/work/handoff',

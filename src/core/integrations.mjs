@@ -1068,6 +1068,17 @@ export function recordIntegrationReview(db, request = {}, options = {}) {
       return response;
     }
 
+    // Serialize verdict changes with the merge that owns this exact claim.
+    // Leave a refused command replayable once the operation releases its lock.
+    if (db.prepare(`
+      SELECT 1 FROM integration_attempts a
+      JOIN repository_locks l ON l.holder = 'integrate:' || a.command_id
+      WHERE a.claim_id = ? AND a.submission_id = ?
+        AND l.operation = 'integrate_submission' AND l.expires_at > ? LIMIT 1
+    `).get(claimId, claim.submission_id, nowMillis(options))) {
+      return { ok: false, code: 'INTEGRATION_IN_PROGRESS', retryable: true, claimId, submissionId: claim.submission_id };
+    }
+
     // A delivery version may be replaced or withdrawn while an older review
     // is still doing its external checks.  Re-read the binding inside this
     // transaction so a late verdict cannot mutate a stale/closed submission,
@@ -1280,6 +1291,8 @@ export function recordIntegrationReceipt(db, request = {}, options = {}) {
       }
     }
 
+    // Replay a committed receipt above even if it already closed the claim.
+    options.assertApproval?.();
     const submission = db.prepare('SELECT * FROM submissions WHERE id = ?').get(submissionId);
     if (!submission) {
       const response = { ok: false, code: 'SUBMISSION_NOT_FOUND', submissionId };

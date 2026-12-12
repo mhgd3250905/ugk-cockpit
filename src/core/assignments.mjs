@@ -727,7 +727,7 @@ export function readDispatchGrantByCode(db, request = {}, options = {}) {
   if (!isNonEmptyString(code)) return invalid('dispatchCode is required.');
   const codeHash = digest(code);
   const timestamp = nowMillis(options);
-  return withImmediateTransaction(db, () => {
+  const operation = () => {
     const candidates = db.prepare(`
       SELECT id FROM dispatch_grants WHERE code_hash = ?
       ${request.grantId !== undefined ? 'AND id = ?' : ''}
@@ -755,7 +755,8 @@ export function readDispatchGrantByCode(db, request = {}, options = {}) {
       ...mapGrant(grantRow(db, grant.id)),
       accepted: grant.state === 'accepted',
     };
-  });
+  };
+  return options.inTransaction === true ? operation() : withImmediateTransaction(db, operation);
 }
 
 /** Revoke an active or previously accepted grant. */
@@ -848,11 +849,12 @@ export function acceptDispatchGrant(db, request = {}, options = {}) {
     commandId,
     kind: 'dispatch.grant.accept',
     request: intent,
+    inTransaction: options.inTransaction === true,
   });
   if (begun.replay) return begun.replay;
 
   const timestamp = iso(nowMillis(options));
-  return withImmediateTransaction(db, () => {
+  const operation = () => {
     const command = readCommand(db, commandId);
     const replay = terminalResult(command);
     if (replay) return replay;
@@ -1027,7 +1029,8 @@ export function acceptDispatchGrant(db, request = {}, options = {}) {
       acceptedAt: timestamp,
     };
     return commitCommand(db, commandId, response, timestamp, sessionId);
-  });
+  };
+  return options.inTransaction === true ? operation() : withImmediateTransaction(db, operation);
 }
 
 function progressRequestMatches(row, request) {
@@ -1124,11 +1127,12 @@ export function appendProgressEvent(db, request = {}, options = {}) {
     kind: 'assignment.progress',
     request: intent,
     runId: sessionId,
+    inTransaction: options.inTransaction === true,
   });
   if (begun.replay) return begun.replay;
 
   const timestamp = iso(nowMillis(options));
-  return withImmediateTransaction(db, () => {
+  const operation = () => {
     const command = readCommand(db, commandId);
     const replay = terminalResult(command);
     if (replay) return replay;
@@ -1311,7 +1315,8 @@ export function appendProgressEvent(db, request = {}, options = {}) {
       createdAt: timestamp,
     };
     return commitCommand(db, commandId, response, timestamp, sessionId);
-  });
+  };
+  return options.inTransaction === true ? operation() : withImmediateTransaction(db, operation);
 }
 
 /** Return the immutable dispatch binding addressed by a one-time code. */
@@ -1457,12 +1462,10 @@ export function completeAssignment(db, request = {}, options = {}) {
  *
  * `/api/v1/mcp/work/begin` has to create the Run and take the write lease
  * (startWriteRun) *before* beginAssignmentWork can run, because that core
- * requires an active Run. Without this pre-check a rejected begin therefore
- * leaves a durable side effect behind: the lease is held and a Run is active
- * while the assignment is still 'accepted', and the error the caller gets says
- * nothing about it. Both are single-threaded and synchronous, so checking here
- * and mutating below cannot be raced by another request in this process.
- * beginAssignmentWork keeps re-checking all of this inside its own transaction;
+ * requires an active Run. Check the caller's revision first so that a stale
+ * begin reports the actual revision conflict even if the lease is occupied.
+ * Both steps now share one transaction and roll back on any rejection.
+ * beginAssignmentWork keeps re-checking all of this inside that transaction;
  * this function is only ever the "do not write if it will be rejected" gate, so
  * it must stay a subset of those checks, never a replacement for them. It does
  * not pre-check the run-lifecycle, worktree-binding and workspace-admission
@@ -1514,10 +1517,11 @@ export function beginAssignmentWork(db, request = {}, options = {}) {
     kind: 'assignment.begin',
     request: intent,
     runId: sessionId,
+    inTransaction: options.inTransaction === true,
   });
   if (begun.replay) return begun.replay;
   const timestamp = iso(nowMillis(options));
-  return withImmediateTransaction(db, () => {
+  const operation = () => {
     const command = readCommand(db, commandId);
     const replay = terminalResult(command);
     if (replay) return replay;
@@ -1580,7 +1584,8 @@ export function beginAssignmentWork(db, request = {}, options = {}) {
       revision: expectedRevision,
       startedAt: run.created_at,
     }, timestamp, sessionId);
-  });
+  };
+  return options.inTransaction === true ? operation() : withImmediateTransaction(db, operation);
 }
 
 /** Read all immutable binding and run context needed by a finish adapter. */

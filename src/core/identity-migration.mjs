@@ -54,6 +54,15 @@ export function statIdentityPair(targetPath) {
   return legacyIdentityPair(statSync(targetPath, { bigint: true }));
 }
 
+// A hard link can identify the same main file in a different directory
+// with independent SQLite sidecars. Include the device for this boot only.
+export function databaseLocationIdentity(dbPath) {
+  return digest(JSON.stringify([
+    statIdentityPair(path.dirname(dbPath)).legacy,
+    statIdentityPair(dbPath).legacy,
+  ]));
+}
+
 export function gitCommonDirectorySync(cwd) {
   const value = gitSync(cwd, ['rev-parse', '--git-common-dir']).stdout;
   if (!value) return null;

@@ -2,17 +2,23 @@
 
 ## 接入指令即归属：declaredWorkspace 声明回退（alpha.51 引入）
 
-入口工具（`ugk_work_context` / `ugk_work_init` / `ugk_work_resume` / `ugk_work_takeover`）的项目归属以用户签发的一次性指令（dispatch / relay / transfer）为准；桥进程的工作目录只是验证输入，不是归属来源。工作目录解析得到项目时维持既有精确比对（Codex/ZCode 行为不变）；解析不到项目（如 Antigravity 的全局常驻桥进程，其工作目录为宿主安装目录）时，接受代理在调用参数中声明的 `declaredWorkspace`（该宿主聊天所工作的项目绝对路径）回退解析。声明受三重约束：仍须落在已登记项目的授权根内并复用既有探测；随后与指令所属项目严格比对，错配即拒绝（`DISPATCH_GRANT_BINDING_MISMATCH` / `RELAY_BINDING_MISMATCH`）；不得覆盖任何可解析的工作目录事实。操作台生成的接入/重发/接力/转交消息均自带「项目目录」提示行；缺声明时的错误响应携带带路径的行动指引。stdio 门仅在这四个入口工具放行该字段（≤1024 字符），`path`/`projectId`/`worktreeId`/`token` 仍全局禁止。端到端验证见 `test/declared-workspace.test.mjs`。
+只有 `ugk_work_context`、`ugk_work_init`、`ugk_work_resume`、`ugk_work_takeover` 接受 `declaredWorkspace`（最多 1024 字符）。默认由桥进程提供工作目录。只有宿主无法解析到已登记的项目时，才可核对当前聊天的工作区与指令中的「项目目录」，将匹配的绝对路径作为 `declaredWorkspace` 传入。服务仍检查已登记的授权范围和目录身份。声明不能覆盖可解析的工作目录，也不授予写入权限。不要传入 `path`、`projectId`、`worktreeId` 或本地凭据。
+
+`init`、`resume` 和 `takeover` 还要核对一次性指令对应的项目与工作副本，错配时拒绝。`context` 查询不消费一次性授权，找不到目录匹配时可能返回 `no_session`。`ugk_work_accept` 只接受 `dispatchCode` 和 `clientRequestId`，指令中的项目目录仅供核对。相关回归见 `test/declared-workspace.test.mjs` 和 `test/audit-2026-09-28-mcp-accept-whitelist.test.mjs`。
 
 ## 文件身份指纹与 schema 30 原地迁移（PR #17 引入）
 
 目录文件身份指纹不再包含 stat device 编号（macOS APFS 卷号会随重启/系统更新漂移，inode+birthtime 已唯一定位目录条目）；device 仅保留在诊断证据中。漂移不等于目录被替换：目录真的被 `cp -R`/替换时 inode 变化，仍会被 100% 拒绝。
 
-schema 30 迁移对每个 worktree 记录按 `canonical_path` 以当前 stat 重算旧格式指纹，与库存旧值精确相等者原地改写为新格式；`repository_identity` 同法，其 common dir 经 `git -C <path> rev-parse --git-common-dir` 求得，并先通过 repository-policy 安全校验（hostile 配置仓库一律不探测、保持原样）。同一轮改写覆盖全部以指纹为键或存指纹的域：`worktrees`、`projects`、`snapshots`、`repository_locks`、`workspace_lifecycle_reservations`，升级前已开始的 run 迁移后仍可正常结束。路径不可达、旧 device 已真漂移或指纹仍不匹配的行保持旧格式，其唯一出路是下面的用户确认重绑；支持本迁移的代码不可被 schema ≤29 的旧程序打开（UNSUPPORTED_SCHEMA_VERSION 拒绝未来版本）。`identity_migration_state`（schema 31）按行记录改写状态，把「schema 已到位」与「按行的改写已收敛」分开：判不了的行（路径不可达、git 尚不可用、敌意配置事后才清除等瞬时原因）与因预算不足被跳过的行都留在 `retry`（仍欠工作）台账（原因、累计尝试次数、首次与最近时间），之后每次开库继续重试直至收敛；判定成功的行进入 `settled`，不再重复 stat/git 探测（真漂移行因此不会每次启动都吃一次 git 成本）。工作副本行被删除后其台账一并清理，因此「是否仍欠工作」的判断同时看未 settled 的行与孤立台账行：台账全部 settled 时开库根本不进写事务（可选的收敛不得为没有的事去抢只有 150ms 预算的写锁），而这一趟本身失败或台账不可读也只记一条 stderr 并继续开库——行保持旧格式是 fail-closed，让服务起不来才是事故。预算按**尝试次数**而非成功次数计（判不了的行往往就是最慢的那一行），且总保证至少尝试一行，避免台账永远不动。这一趟仍发生在 pre-listen 阶段（此时没有事件循环会被同步 git 探测拖住）。只读排查入口是 `identityMigrationBacklog(db)`，非空即表示还有行的位置身份尚未收敛。`POST /api/v1/projects/:id/confirm-location` 仍是「目录真的变了」的唯一出路；台账里因目录不可达而留下的行不需要人工确认，路径恢复后自行收敛。重复执行与收敛性覆盖真实历史数据、全新进程重建与「瞬时不可达后恢复」三类夹具：`test/confirm-location.test.mjs`、`test/audit-2026-09-27-identity-retry.test.mjs`。
+schema 30 迁移对每个 worktree 记录按 `canonical_path` 以当前 stat 重算旧格式指纹，与库存旧值精确相等者原地改写为新格式；`repository_identity` 同法，其 common dir 经 `git -C <path> rev-parse --git-common-dir` 求得，并先通过 repository-policy 安全校验（hostile 配置仓库一律不探测、保持原样）。同一轮改写覆盖全部以指纹为键或存指纹的域：`worktrees`、`projects`、`snapshots`、`repository_locks`、`workspace_lifecycle_reservations`，升级前已开始的 run 迁移后仍可正常结束。暂时无法判断或指纹不匹配的行保留旧格式。确认身份已变化的目录须经用户确认重绑。支持 schema ≤29 的旧程序会以 `UNSUPPORTED_SCHEMA_VERSION` 拒绝打开升级后的数据库。`identity_migration_state`（schema 31）按行记录改写状态，把「schema 已到位」与「按行的改写已收敛」分开：判不了的行（路径不可达、git 尚不可用、敌意配置事后才清除等瞬时原因）与因预算不足被跳过的行都留在 `retry`（仍欠工作）台账（原因、累计尝试次数、首次与最近时间），之后每次开库继续重试直至收敛；判定成功的行进入 `settled`，不再重复 stat/git 探测（真漂移行因此不会每次启动都吃一次 git 成本）。工作副本行被删除后其台账一并清理，因此「是否仍欠工作」的判断同时看未 settled 的行与孤立台账行：台账全部 settled 时开库根本不进写事务（可选的收敛不得为没有的事去抢只有 150ms 预算的写锁），而这一趟本身失败或台账不可读也只记一条 stderr 并继续开库——行保持旧格式是 fail-closed，让服务起不来才是事故。预算按**尝试次数**而非成功次数计（判不了的行往往就是最慢的那一行），且总保证至少尝试一行，避免台账永远不动。这一趟仍发生在 pre-listen 阶段（此时没有事件循环会被同步 git 探测拖住）。只读排查入口是 `identityMigrationBacklog(db)`，非空即表示还有行的位置身份尚未收敛。`POST /api/v1/projects/:id/confirm-location` 仍是「目录真的变了」的唯一出路；台账里因目录不可达而留下的行不需要人工确认，路径恢复后自行收敛。重复执行与收敛性覆盖真实历史数据、全新进程重建与「瞬时不可达后恢复」三类夹具：`test/confirm-location.test.mjs`、`test/audit-2026-09-27-identity-retry.test.mjs`。
 
-`POST /api/v1/projects/:id/confirm-location`（仅浏览器会话）在同路径不变式下由用户确认重绑：拒绝存在活跃 run/租约、pending/accepted/active 邀请或同仓库未过期锁/预留的工作链（409 `PROJECT_LOCATION_CONFIRMATION_BUSY`，先在工作台完成接管或结束）；确认范围内同 `repository_identity` 的全部 worktree 行（含开发空间与送审来源）一并重绑并退休旧键控锁与预留，不留永久孤儿行。普通文件夹项目（`folder:` 身份）走 `observeProjectFolder` 同一口径，状态豁免为 `folder_ready`。命令日志幂等重放在选择授权 5 分钟 TTL 过后仍返回原回执；`FolderGrantStore` 与空目录授权同语义（TTL 只把守首次使用，同命令崩溃可恢复，支持 unclaim 释放）。
+`POST /api/v1/projects/:id/confirm-location` 仅由用户在浏览器中重新选择同一路径并确认。未冻结的工作副本若有活跃运行、写入租约、已接入或进行中的任务，返回 409 `PROJECT_LOCATION_CONFIRMATION_BUSY`。待接入邀请通常也会阻止确认，主项目的特殊恢复流程见下文。自 alpha.62 起，工作台已签发转交且仍为 `pending` 的工作副本处于冻结期，允许在接手前确认新代码位置。接手码过期后冻结仍保留。接手完成或取消转交后，常规检查恢复。同仓库未过期的锁和未结算的工作副本操作预留始终阻止重绑。
 
-已知限制（2026-09-22 复审确认，用户知悉后合并）：漂移前已存在的 pending 接入任务没有取消或过期路径，且漂移期间其 accept/reissue 会先被身份校验拒绝，对应项目的位置确认将持续返回 BUSY；此类项目需先由用户完成或接手该邀请，后续版本应把 pending 从确认守卫中放开（pending 无会话、run 或租约，accept 时会重新探测验证身份）。
+重绑会更新主项目及同一仓库内可读取的工作副本（包括开发空间与送审来源），无法读取的副本保留原身份。用回执中的 `reboundWorktreeIds` 核对实际范围。普通文件夹项目走 `observeProjectFolder`，可接受 `folder_ready`。选择授权有效期为 5 分钟，只限制首次使用。相同命令重放可在过期后取得原回执，执行中断时仍可按原命令恢复。
+
+2026-09-22 复审记录的待接入邀请与转交冻结是两种状态。手动关闭开发工作线会撤销该线尚未接手、没有会话的邀请，主工作线不支持关闭。
+
+自 alpha.69 起，主项目同一路径的目录或仓库身份变化时，工作台允许用户在确认位置时一并撤销该位置从未被接手的旧邀请。首次请求返回 `PROJECT_LOCATION_PENDING_INVITATIONS`、邀请数量与摘要，不改变邀请或位置。用户确认后重新选择同一目录，工作台以新操作编号和 `cancelPendingDigest` 提交。摘要绑定新旧位置身份、邀请及授权状态。比对不符时必须重新核对，不能按旧确认继续。核对通过后，在同一事务内撤销旧邀请及其有效授权并重绑位置，回执 `cancelledInvitations` 给出撤销数量。已接入的会话不在撤销范围内。
 
 ## 项目展示与工作线操作（alpha.43 引入 / schema 29）
 
@@ -75,9 +81,9 @@ schema 25 在 `commands` 增加操作者类型、平台及宿主会话 ID 三列
 
 `awaiting_resume` 的待接力工作会话可由平台授权覆盖：原 active Relay 标为 expired，并推进 revision；随后即使取消转交也不能复活旧接力码。standby 和已结束工作会话仍可查看，不能通过该入口绕过原状态规则取得写入权。
 
-`ugk_work_takeover` 仅消费 `{ sessionId, clientRequestId, transferCode }`；模型不能以“用户已确认”、旧 confirmationRequestId 或旧两步参数签发异常接手权限。过期 resume 的新请求必须到工作台授权；以前已经成功的幂等回执保留原事实，当前能力另按数据库计算，不恢复旧权限。有效普通 Relay 接收保持正常流程。
+`ugk_work_takeover` 必须提供 `sessionId`、`clientRequestId`、`transferCode`，仅在上述工作目录回退场景可附加 `declaredWorkspace`。接手必须由用户在工作台授权。聊天内确认、旧 `confirmationRequestId` 或旧两步流程都不能签发权限。过期的接力码需要工作台重新授权。历史成功回执只证明当时的结果，当前能力另按数据库计算。
 
-`ugk_work_resume` 的工具定义与 HTTP 边界已同步只发布 `{ continueCode, clientRequestId }`（2026-09-28 括注：本句少列一个字段。当前 schema 与 HTTP 边界接受的是 `{ continueCode, clientRequestId, declaredWorkspace }`——第三个字段是 alpha.51「接入指令即归属」给全局登记宿主用的工作目录回退，见本文开头与 `src/mcp/stdio-protocol.mjs` 的 resume 定义；退役的只是 `confirmationRequestId`/`expectedRevision`，本处不再重复复述字段清单，以免再次过期）：过期 Relay 的第一步就被工作台授权要求拒绝，服务不再产生可供第二步确认的 offer，继续公布 `confirmationRequestId`/`expectedRevision` 只会让 Agent 走进必然失败的分支。stdio bridge 在本地就拒绝这两个参数并给出“到工作台授权转交后再用 `ugk_work_takeover`”的指引；直接按 HTTP 调用的旧客户端只收到通用 `INVALID_REQUEST`（该回执不带指引），恢复入口即本条所述的工作台转交面板。
+`ugk_work_resume` 必须提供 `continueCode` 和 `clientRequestId`，同样只在工作目录回退时附加 `declaredWorkspace`。过期接力不会生成第二步确认请求。stdio 桥会拒绝旧 `confirmationRequestId` 和 `expectedRevision`，引导用户在工作台授权转交后再使用 `ugk_work_takeover`。直接发来旧参数的 HTTP 客户端收到 `INVALID_REQUEST`。
 
 签发回执重放时，只在当前授权仍有效时重新提供同一码；已消费、取消、过期或替代只返回当前处理状态，不展示可继续使用的空码或旧码。结果未知时保留原参数与原幂等键重试，不自动创建新授权。消费授权、冻结检查、CAS、新 owner、撤销旧 owner、C 接手节点与回执原子提交。
 

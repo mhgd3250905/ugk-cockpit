@@ -10,6 +10,10 @@
 @import '@appica/ui-react/styles.css';
 @source '../../node_modules/@appica/ui-react/dist';
 
+/* Base UI's popup scrollbars use local CSS under the service's style-src policy. */
+.base-ui-disable-scrollbar { scrollbar-width: none; }
+.base-ui-disable-scrollbar::-webkit-scrollbar { display: none; }
+
 /* ==========================================================================
    品牌令牌 · 覆盖 Appica 语义色板（暗色 = 默认）
    ========================================================================== */

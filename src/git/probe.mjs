@@ -122,13 +122,17 @@ export async function git(cwd, args, {
   // 需要逐字节输出（分隔符记录、路径列表）的调用显式要求 raw。
   raw = false,
   signal,
+  beforeWrite,
 } = {}) {
   const configArgs = Array.isArray(config)
     ? config
     : Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${value}`]);
   let childClosed;
   try {
-    const execution = execFileAsync('git', [...SAFE_GIT_PREFIX, ...await remoteAuthArguments(args), ...configArgs, ...args], {
+    const auth = await remoteAuthArguments(args);
+    // No asynchronous work may separate the final ownership check and spawn.
+    beforeWrite?.();
+    const execution = execFileAsync('git', [...SAFE_GIT_PREFIX, ...auth, ...configArgs, ...args], {
       cwd,
       signal,
       timeout: timeoutMs,

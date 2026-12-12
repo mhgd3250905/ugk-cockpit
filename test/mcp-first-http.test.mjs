@@ -83,6 +83,8 @@ test('existing Agent initializes the registered project, continues, and hands of
   // the self-locate hint for hosts whose bridge cannot resolve a working
   // directory. The service token still must never appear.
   assert.equal(assignment.message.includes(`项目目录：${root}`), true);
+  assert.match(assignment.message, /declaredWorkspace/);
+  assert.doesNotMatch(assignment.message, /不要传路径/);
   assert.equal(assignment.message.includes(TOKEN), false);
   const reissueResponse = await post(
     service,
@@ -191,6 +193,8 @@ test('existing Agent initializes the registered project, continues, and hands of
   assert.equal(standbyResponse.status, 201, await standbyResponse.clone().text());
   const standby = await standbyResponse.json();
   const standbyCode = standby.message.match(/dispatchCode: "([^"]+)"/)?.[1];
+  assert.ok(standby.message.includes(`项目目录：${root}`));
+  assert.doesNotMatch(standby.message, /declaredWorkspace/);
   assert.ok(standbyCode);
 
   const standbyAcceptResponse = await post(service, '/api/v1/mcp/work/accept', {

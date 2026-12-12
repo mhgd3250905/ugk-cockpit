@@ -1,10 +1,31 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { identityMigrationBacklog } from '../src/core/identity-migration.mjs';
+import { databaseLocationIdentity, identityMigrationBacklog } from '../src/core/identity-migration.mjs';
+
+const FILE_MISMATCH = 'Database/service file mismatch. Verification did not modify the projects. Check the data directory and running service in docs/LOCAL_SERVICE_RECOVERY.md.';
 
 // Use the browser session of the actual listener, never a token from another file view.
 export async function verifyServiceData(directory, url) {
-  const db = new DatabaseSync(path.join(directory, 'cockpit.db'), { readOnly: true });
+  const dbPath = path.join(directory, 'cockpit.db');
+  const identity = databaseLocationIdentity(dbPath);
+  const shell = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const cookie = shell.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ');
+  await shell.body?.cancel();
+  const response = await fetch(new URL('/api/v1/dashboard', url), {
+    headers: { cookie, 'x-ugk-verify-database': '1' }, signal: AbortSignal.timeout(10000),
+  });
+  const dashboard = await response.json();
+  if (!response.ok || dashboard?.ok !== true || !Array.isArray(dashboard.projects)) {
+    throw new Error('Project list could not be loaded from the running service.');
+  }
+  const openedIdentity = response.headers.get('x-ugk-database-identity');
+  if (!openedIdentity) {
+    throw new Error('The service did not report its database identity. Verification did not modify the projects. Check the service version and data directory in docs/LOCAL_SERVICE_RECOVERY.md.');
+  }
+  // Even a read-only connection can create -wal and -shm in the wrong
+  // directory. Verify both identities before allowing SQLite to open it.
+  if (openedIdentity !== identity || databaseLocationIdentity(dbPath) !== identity) throw new Error(FILE_MISMATCH);
+  const db = new DatabaseSync(dbPath, { readOnly: true });
   let projects;
   let owedIdentities = [];
   try {
@@ -28,25 +49,22 @@ export async function verifyServiceData(directory, url) {
       + `${entry.attempts ? `，已尝试 ${entry.attempts} 次` : ''}）。`
       + '目录重新可见后会在下一次开库自动收敛；不要重新 init、移除项目或清库。');
   }
-  const shell = await fetch(url, { signal: AbortSignal.timeout(5000) });
-  const cookie = shell.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ');
-  const response = await fetch(new URL('/api/v1/dashboard', url), {
-    headers: { cookie }, signal: AbortSignal.timeout(10000),
-  });
-  const dashboard = await response.json();
-  if (!response.ok || !dashboard.ok || !Array.isArray(dashboard.projects)) {
-    throw new Error('Project list could not be loaded from the running service.');
-  }
   const actual = new Set(dashboard.projects.map((project) => project.id));
-  if (projects.length !== actual.size || projects.some((project) => !actual.has(project.id))) {
-    throw new Error(`Database/service project mismatch: database=${projects.length}, service=${actual.size}.`);
+  if (projects.length !== dashboard.projects.length || actual.size !== projects.length
+    || projects.some((project) => !actual.has(project.id))) {
+    throw new Error(`Database/service project mismatch: database=${projects.length}, service=${dashboard.projects.length}.`);
   }
   for (const project of projects) {
     const detail = await fetch(new URL(`/api/v1/projects/${encodeURIComponent(project.id)}`, url), {
       headers: { cookie }, signal: AbortSignal.timeout(10000),
     });
-    if (!detail.ok || !(await detail.json()).ok) throw new Error(`Project detail failed: ${project.id}`);
+    const body = await detail.json();
+    if (!detail.ok || body?.ok !== true || body.project?.id !== project.id) {
+      throw new Error(`Project detail failed: ${project.id}`);
+    }
   }
+  // The selected file must still be the one we examined before network I/O.
+  if (databaseLocationIdentity(dbPath) !== identity) throw new Error(FILE_MISMATCH);
   return projects.length;
 }
 
