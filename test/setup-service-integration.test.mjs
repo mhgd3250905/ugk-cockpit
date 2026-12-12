@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -32,7 +33,12 @@ test('installer starts a real isolated service and verifies an existing project 
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await bounded(closed, 5000, 'Fixture service did not exit');
     }
-    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // Windows can release Git's directory handles after the process closes.
+    // Allow the event loop to drain between retries and never mask a real leak.
+    assert.equal(path.dirname(directory), realpathSync(os.tmpdir()));
+    assert.ok(path.basename(directory).startsWith('ugk-setup-service-'));
+    await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    assert.equal(existsSync(directory), false);
   });
   const repository = path.join(directory, 'repository');
   mkdirSync(repository);
@@ -141,4 +147,20 @@ test('installer starts a real isolated service and verifies an existing project 
     assert.equal(response.status, expectedStatus);
     assert.equal(response.headers.get('x-ugk-database-identity'), null);
   }
+
+  // This fixture tests a successful installation. Drain the isolated server's
+  // background Git observations and SQLite connection before removing files.
+  // The after hook's forced stop is only for failing tests or a stuck worker.
+  const shutdown = await fetch(new URL('api/v1/service/shutdown', serviceUrl), {
+    method: 'POST',
+    headers: {
+      cookie, origin: new URL(serviceUrl).origin, 'sec-fetch-site': 'same-origin',
+      'content-type': 'application/json', 'x-ugk-client-id': 'setup-fixture-browser',
+    },
+    body: JSON.stringify({ userConfirmed: true }),
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(shutdown.status, 202);
+  assert.deepEqual(await shutdown.json(), { ok: true, status: 'stopping' });
+  assert.equal(await bounded(closed, 8000, 'Isolated service did not drain'), 0);
 });
